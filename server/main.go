@@ -294,6 +294,22 @@ func main() {
 	if !json.Valid(iceServers) {
 		log.Fatal("ICE_SERVERS is not valid JSON")
 	}
+	for _, id := range strings.Split(os.Getenv("APPLE_APP_IDS"), ",") {
+		if id = strings.TrimSpace(id); id != "" {
+			appleAppIDs = append(appleAppIDs, id)
+		}
+	}
+	downloads = &dist{
+		dir:           envOr("DIST_DIR", "/data/dist"),
+		uploadToken:   os.Getenv("DIST_UPLOAD_TOKEN"),
+		downloadToken: os.Getenv("DIST_TOKEN"),
+		androidID:     envOr("ANDROID_APP_ID", "com.benrasmussen.meleetactics"),
+		iosID:         envOr("IOS_BUNDLE_ID", "com.benrasmussen.meleetactics"),
+		alias:         os.Getenv("DIST_ALIAS"),
+	}
+	if downloads.enabled() {
+		log.Printf("dist: serving the Android build from %s", downloads.dir)
+	}
 	web := webDir
 	devDisc = os.Getenv("DEV_DISC")
 	if devDisc != "" {
@@ -314,7 +330,28 @@ var (
 	webDir     = "./web"
 	iceServers = json.RawMessage(defaultICE)
 	devDisc    string
+	// APPLE_APP_IDS: the iOS app's TEAMID.bundle-id, comma separated. With
+	// them, a lobby's invite link (/?join=ROOM) opens the app on an iPhone
+	// that has it, as a universal link, and the page everywhere else.
+	appleAppIDs []string
+	// The Android build's downloads (dist.go): DIST_UPLOAD_TOKEN and DIST_TOKEN
+	// turn them on; DIST_DIR is where the build is kept (a volume on fly.io).
+	downloads = &dist{}
 )
+
+// appSiteAssociation is what iOS fetches to learn which links open the app:
+// only invite links, so the page itself still opens in Safari.
+func appSiteAssociation(ids []string) []byte {
+	b, _ := json.Marshal(map[string]any{
+		"applinks": map[string]any{
+			"details": []any{map[string]any{
+				"appIDs":     ids,
+				"components": []any{map[string]any{"/": "/", "?": map[string]string{"join": "*"}}},
+			}},
+		},
+	})
+	return b
+}
 
 func httpMux(h *hub) *http.ServeMux {
 	mux := http.NewServeMux()
@@ -329,6 +366,13 @@ func httpMux(h *hub) *http.ServeMux {
 		w.Header().Set("Cache-Control", "no-store")
 		json.NewEncoder(w).Encode(h.lobbies())
 	})
+	if len(appleAppIDs) > 0 {
+		mux.HandleFunc("/.well-known/apple-app-site-association", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.Write(appSiteAssociation(appleAppIDs))
+		})
+	}
+	downloads.routes(mux)
 	if devDisc != "" {
 		// Local testing only: the page streams this disc (?dev_disc=1)
 		// instead of asking for a file in every tab. Never set in a

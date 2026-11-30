@@ -121,6 +121,29 @@ const INTENT_COLOURS = {
 // player: below the game in portrait, split across the two side bands in
 // landscape. A tap picks and locks in that move; while the other player is
 // choosing it shows that instead.
+// GameCube colours for a move's button (tacticsicons.c buttonFor): A green,
+// B red, Z purple, the C-stick yellow, the shoulders grey, X/Y light grey,
+// the control stick dark grey.
+const BUTTON_COLOURS = {
+  A: '#1aa86e', B: '#d8413a', Z: '#7656d0', C: '#e9b417', R: '#8c8c9c', X: '#c9c9d6', S: '#55556a', W: '#3c3c4c',
+};
+
+// A baked sticker (a PNG the game saved in its file system), as a URL the
+// page can show; made once per file.
+const stickers = new Map();
+function stickerUrl(file) {
+  if (!file) return null;
+  if (!stickers.has(file)) {
+    try {
+      const bytes = globalThis.Module.FS.readFile(file);
+      stickers.set(file, URL.createObjectURL(new Blob([bytes], { type: 'image/png' })));
+    } catch {
+      stickers.set(file, null);
+    }
+  }
+  return stickers.get(file);
+}
+
 export function createPlanOverlay({ stage, pick }) {
   const left = document.createElement('div');
   const right = document.createElement('div');
@@ -154,6 +177,64 @@ export function createPlanOverlay({ stage, pick }) {
     return button;
   }
 
+  // A pick as pictures (tactics_OptionIcon): each step the fighter's own
+  // silhouette, traced on this device, on its GameCube button's colour.
+  function tile(icon, label, index, cursor) {
+    const button = document.createElement('button');
+    button.className = index === cursor ? 'plan-tile current' : 'plan-tile';
+    button.setAttribute('aria-label', label);
+    const steps = icon.split('\x1e').filter((part) => part.length >= 2);
+    const pictures = document.createElement('div');
+    pictures.className = 'steps';
+    steps.forEach((part, i) => {
+      if (i > 0) pictures.append(Object.assign(document.createElement('i'), { className: 'step-arrow' }));
+      const key = part[0];
+      const way = { F: '→', B: '←', U: '↑', D: '↓' }[part[1]] || '';
+      // The input as the game names it: "A→" is side A, "B↑" up B.
+      const badge = ('ABZC'.includes(key) ? key : '') + way;
+      const step = document.createElement('span');
+      step.className = 'step';
+      step.style.setProperty('--bg', BUTTON_COLOURS[key] || '#3c3c4c');
+      step.style.setProperty('--ink', key === 'X' ? '#24242e' : '#fff');
+      if (key === 'W') {
+        // Waiting: no move, an hourglass.
+        const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+        svg.setAttribute('viewBox', '0 0 24 24');
+        const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+        path.setAttribute('d', 'M7 5h10L7 19h10Z');
+        path.setAttribute('class', 'wait');
+        svg.append(path);
+        step.append(svg);
+      } else {
+        const url = stickerUrl(part.slice(2));
+        if (url) step.append(Object.assign(document.createElement('img'), { src: url, alt: '' }));
+      }
+      if (badge) step.append(Object.assign(document.createElement('b'), { className: 'badge', textContent: badge }));
+      pictures.append(step);
+    });
+    // The name under the pictures: "Forward Air"; "Grab › Up Throw" for a
+    // two-step move.
+    const split = label.match(/^(.+?)(?::\s*|\s+>\s+)(.+)$/);
+    const name = split ? (steps.length > 1 && label.includes('>') ? `${split[1]} › ${split[2]}` : split[2]) : label;
+    button.append(pictures, Object.assign(document.createElement('span'), { className: 'name', textContent: name }));
+    button.addEventListener('pointerdown', (event) => {
+      event.preventDefault();
+      if (navigator.vibrate) navigator.vibrate(10);
+      for (const b of stage.querySelectorAll('.plan-tile')) b.classList.remove('current');
+      button.classList.add('current', 'chosen');
+      ripple(button, event);
+      pick(index);
+    });
+    return button;
+  }
+
+  function tiles(list) {
+    const el = document.createElement('div');
+    el.className = 'plan-tiles';
+    el.append(...list);
+    return el;
+  }
+
   function head(text, strong) {
     const el = document.createElement('div');
     el.className = 'plan-head';
@@ -161,13 +242,29 @@ export function createPlanOverlay({ stage, pick }) {
     return el;
   }
 
-  function show(parts, cursor) {
-    last = parts ? [parts, cursor] : null;
+  function show(parts, cursor, icons) {
+    last = parts ? [parts, cursor, icons] : null;
     if (!parts) {
       left.hidden = right.hidden = true;
       return;
     }
-    const [title, sub, ...labels] = parts;
+    const [title, sub, ...marked] = parts;
+    // A row with icons comes marked (plan_web.c), so a bake shows at once.
+    const labels = marked.map((label) => label.replace(/\x1d$/, ''));
+    if (labels.length && icons && icons.length === labels.length && icons.every(Boolean)) {
+      const all = labels.map((label, index) => tile(icons[index], label, index, cursor));
+      if (landscape.matches) {
+        const half = Math.ceil(all.length / 2);
+        left.replaceChildren(tiles(all.slice(0, half)));
+        right.replaceChildren(tiles(all.slice(half)));
+        right.hidden = false;
+      } else {
+        left.replaceChildren(tiles(all));
+        right.hidden = true;
+      }
+      left.hidden = false;
+      return;
+    }
     const rows = labels.map((label, index) => row(label, index, cursor));
     if (landscape.matches) {
       // Half the rows each side, in order: left first.
@@ -256,9 +353,9 @@ export function createFighterPicker({ stage, pick, press, tapRow, icons }) {
 
   // A menu row as a button. A click, not a pointerdown: sharing an invite
   // needs the tap to count as the user's gesture.
-  function rowButton(label, row) {
+  function rowButton(label, row, style) {
     const el = document.createElement('button');
-    el.className = /share|ready|create/i.test(label) ? 'picker-action fight' : 'picker-action back';
+    el.className = `picker-action ${style || (/share|ready|create/i.test(label) ? 'fight' : 'back')}`;
     // The game's rows are in capitals; buttons read better in sentence case.
     el.textContent = label === label.toUpperCase() ? label.charAt(0) + label.slice(1).toLowerCase() : label;
     el.addEventListener('pointerdown', (event) => ripple(el, event));
@@ -309,6 +406,22 @@ export function createFighterPicker({ stage, pick, press, tapRow, icons }) {
       buttons.append(action('Back', 'back', PAD.b));
       left.replaceChildren(head('You', nameOf(p1)), grid(0, p1, true));
       right.replaceChildren(head('Online', ''), buttons);
+    } else if (mode === 3) {
+      // The open lobbies: a tap joins (menu row i, chosen with A); or create one.
+      const joins = document.createElement('div');
+      joins.className = 'picker-rows';
+      // Same-named lobbies come as "Zelda (VRG5PD)": the code goes last.
+      const joinTitle = (name) => name.replace(/^(.*) \((\w+)\)$/, '$1\'s lobby ($2)').replace(/^(?!.*'s lobby)(.*)$/, '$1\'s lobby');
+      rows.forEach((name, i) => joins.append(rowButton(`Join ${joinTitle(name)}`, i, 'back')));
+      if (!rows.length) {
+        joins.append(Object.assign(document.createElement('p'), { className: 'picker-hint',
+          textContent: 'Nobody is hosting right now. Create a lobby and share its link, or wait here: new lobbies show up on their own.' }));
+      }
+      const others = document.createElement('div');
+      others.className = 'picker-rows';
+      others.append(rowButton('Create a lobby', 99, 'fight'), action('Back', 'back', PAD.b));
+      left.replaceChildren(head(rows.length ? 'Open lobbies' : 'No open lobbies', ''), joins);
+      right.replaceChildren(head('Online', ''), others);
     }
   }
 }

@@ -14,6 +14,16 @@ extern "C" {
 #define PC_MEM1_SIZE (96u * 1024 * 1024)
 #define PC_ARAM_SIZE (16u * 1024 * 1024)
 
+/* The port's own files (fonts, UI, controller database), in this directory
+ * beside the executable. An iOS app bundle cannot hold one named "resources":
+ * on a case-insensitive disk it is the reserved Resources, and codesign
+ * rejects the bundle. */
+#if defined(MELEE_IOS_SHELL)
+#define PC_RESOURCES_DIR "game-resources"
+#else
+#define PC_RESOURCES_DIR "resources"
+#endif
+
 void pc_platform_init(void);
 
 /* Frame boundary: presents the current frame, pumps events, starts the next
@@ -21,6 +31,8 @@ void pc_platform_init(void);
 void pc_frame_boundary(void);
 /* Simulation frame period the boundary paces to (60.000 Hz), src/pc/vi.c. */
 uint64_t pc_sim_period_ns(void);
+/* Run frames as fast as they render, unshown and unpaced (the move icon bake). */
+void pc_set_turbo(bool on);
 /* Sleep (at most 1 ms) toward the next due OSAlarm instead of spinning for it,
  * and a 0.1 ms sleep for the game's disc wait loops, src/pc/os.c. */
 void pc_os_wait_alarm(void);
@@ -117,6 +129,8 @@ float pc_audio_get_sfx_volume(void);
 /* false bypasses the aux effects (stage reverb and echo); the dry mix is
  * unchanged. On by default. */
 void pc_audio_set_reverb(bool on);
+/* Silences everything for a while (true) without changing the volume. */
+void pc_audio_hush(bool hush);
 
 /* Texture replacements (src/pc/textures.cpp) */
 void pc_textures_init(void);

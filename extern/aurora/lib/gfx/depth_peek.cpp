@@ -7,6 +7,8 @@
 #include "../webgpu/gpu_prof.hpp"
 
 #include <algorithm>
+#include <cmath>
+#include <cstring>
 #include <array>
 #include <chrono>
 #include <mutex>
@@ -25,7 +27,7 @@ using webgpu::g_queue;
 
 using Clock = std::chrono::steady_clock;
 
-constexpr size_t SlotCount = 3;
+constexpr size_t SlotCount = 8; // whole-frame readers (the move-icon bake) keep several in flight
 constexpr uint32_t WorkgroupSizeX = 8;
 constexpr uint32_t WorkgroupSizeY = 8;
 constexpr uint32_t DepthPeekSnapshotHz = 30;
@@ -47,6 +49,9 @@ struct LatestSnapshot {
   uint32_t width = 0;
   uint32_t height = 0;
   std::vector<uint32_t> data;
+  uint32_t originX = 0; ///< where a cropped snapshot's box starts in the frame
+  uint32_t originY = 0;
+  uint32_t tag = 0;     ///< the tag of the request it answered
 };
 
 enum class SlotState : uint8_t {
@@ -63,12 +68,26 @@ struct Slot {
   uint32_t height = 0;
   uint64_t byteSize = 0;
   SlotState state = SlotState::Available;
+  /* The frame's colour too, in full-size snapshots (whole-frame readers). */
+  wgpu::Buffer colorBuffer;
+  uint32_t colorWidth = 0;
+  uint32_t colorHeight = 0;
+  uint32_t colorRowBytes = 0;
+  wgpu::TextureFormat colorFormat = wgpu::TextureFormat::Undefined;
+  bool withColor = false;
+  int pendingMaps = 0;
+  bool depthMapped = false;
+  bool colorMapped = false;
+  uint32_t originX = 0;
+  uint32_t originY = 0;
+  uint32_t tag = 0;
 };
 
 struct PendingMap {
   size_t slotIdx = 0;
   wgpu::Buffer readbackBuffer;
   uint64_t byteSize = 0;
+  bool color = false;
 };
 
 bool g_enabled = false;
@@ -79,6 +98,32 @@ wgpu::ComputePipeline g_pipeline;
 bool g_snapshotRequested = false;
 Clock::time_point g_nextSnapshotTime;
 LatestSnapshot g_latest;
+/* The latest full-size snapshot's colour, RGBA8, row by row. */
+struct LatestColor {
+  uint32_t width = 0;
+  uint32_t height = 0;
+  std::vector<uint8_t> rgba;
+} g_latestColor;
+/* Counts finished snapshots, so a reader can wait for one taken after it
+ * changed the scene. */
+uint32_t g_serial = 0;
+/* Snapshots at the render target's own size instead of the logical one. */
+bool g_fullSize = false;
+bool g_warnedFormat = false;
+/* Set by a whole-frame reader with its request; the snapshot carries it. */
+uint32_t g_requestTag = 0;
+/* In full-size mode, only this box of the frame (w == 0: all of it). */
+struct {
+  uint32_t x = 0, y = 0, w = 0, h = 0;
+} g_crop;
+/* Full-size snapshots not yet taken by next_snapshot, oldest first: several
+ * can finish between two reads, and each answers its own request. */
+struct Published {
+  LatestSnapshot depth;
+  LatestColor color;
+};
+std::vector<Published> g_backlog;
+constexpr size_t BacklogCap = 16;
 std::mutex g_mutex;
 
 constexpr std::string_view ShaderPreamble = R"(
@@ -285,23 +330,110 @@ Slot* find_available_slot(uint32_t width, uint32_t height) {
   return nullptr;
 }
 
-void complete_slot(size_t slotIdx, wgpu::MapAsyncStatus status, wgpu::StringView message) {
-  std::lock_guard lock{g_mutex};
-  auto& slot = g_slots[slotIdx];
-  if (status == wgpu::MapAsyncStatus::Success) {
+float half_to_float(uint16_t h) {
+  const uint32_t sign = (h >> 15) & 1, exp = (h >> 10) & 0x1f, mant = h & 0x3ff;
+  float v;
+  if (exp == 0) {
+    v = std::ldexp(static_cast<float>(mant), -24);
+  } else if (exp == 31) {
+    v = mant ? 0.f : 65504.f;
+  } else {
+    v = std::ldexp(static_cast<float>(mant | 0x400), static_cast<int>(exp) - 25);
+  }
+  return sign ? -v : v;
+}
+
+/* Both maps of a slot (depth, and colour when it has one) are in: publish
+ * them together under one serial, so a reader gets one frame's pair. */
+void publish_slot(Slot& slot) {
+  bool published = false;
+  /* Full-size snapshots only join the backlog: the reader takes them in turn
+   * (next_snapshot), and the one it is reading stays put meanwhile, even as
+   * readbacks finish on other threads. */
+  LatestSnapshot depth;
+  LatestColor color;
+  auto& g_latest = g_fullSize ? depth : ::aurora::gfx::depth_peek::g_latest;
+  auto& g_latestColor = g_fullSize ? color : ::aurora::gfx::depth_peek::g_latestColor;
+  if (slot.depthMapped) {
     const auto valueCount = static_cast<size_t>(slot.width) * static_cast<size_t>(slot.height);
     const auto* mapped =
         static_cast<const uint32_t*>(slot.readbackBuffer.GetConstMappedRange(0, valueCount * sizeof(uint32_t)));
     if (mapped != nullptr) {
       g_latest.width = slot.width;
       g_latest.height = slot.height;
+      g_latest.originX = slot.originX;
+      g_latest.originY = slot.originY;
+      g_latest.tag = slot.tag;
       g_latest.data.assign(mapped, mapped + valueCount);
+      published = true;
     }
     slot.readbackBuffer.Unmap();
+  }
+  if (slot.colorMapped) {
+    const auto* mapped = static_cast<const uint8_t*>(
+        slot.colorBuffer.GetConstMappedRange(0, static_cast<size_t>(slot.colorRowBytes) * slot.colorHeight));
+    if (mapped != nullptr) {
+      g_latestColor.width = slot.colorWidth;
+      g_latestColor.height = slot.colorHeight;
+      g_latestColor.rgba.resize(static_cast<size_t>(slot.colorWidth) * slot.colorHeight * 4);
+      const auto f = slot.colorFormat;
+      const bool bgra = f == wgpu::TextureFormat::BGRA8Unorm || f == wgpu::TextureFormat::BGRA8UnormSrgb;
+      for (uint32_t y = 0; y < slot.colorHeight; ++y) {
+        const uint8_t* src = mapped + static_cast<size_t>(y) * slot.colorRowBytes;
+        uint8_t* dst = g_latestColor.rgba.data() + static_cast<size_t>(y) * slot.colorWidth * 4;
+        for (uint32_t x = 0; x < slot.colorWidth; ++x) {
+          if (f == wgpu::TextureFormat::RGB10A2Unorm) {
+            uint32_t v;
+            std::memcpy(&v, src + x * 4, 4);
+            dst[x * 4 + 0] = static_cast<uint8_t>((v & 0x3ff) >> 2);
+            dst[x * 4 + 1] = static_cast<uint8_t>(((v >> 10) & 0x3ff) >> 2);
+            dst[x * 4 + 2] = static_cast<uint8_t>(((v >> 20) & 0x3ff) >> 2);
+            dst[x * 4 + 3] = static_cast<uint8_t>(((v >> 30) & 3) * 85);
+          } else if (f == wgpu::TextureFormat::RGBA16Float) {
+            for (int c = 0; c < 4; ++c) {
+              uint16_t h;
+              std::memcpy(&h, src + x * 8 + c * 2, 2);
+              const float v = half_to_float(h);
+              dst[x * 4 + c] = static_cast<uint8_t>(std::clamp(v, 0.f, 1.f) * 255.f + 0.5f);
+            }
+          } else {
+            dst[x * 4 + 0] = src[x * 4 + (bgra ? 2 : 0)];
+            dst[x * 4 + 1] = src[x * 4 + 1];
+            dst[x * 4 + 2] = src[x * 4 + (bgra ? 0 : 2)];
+            dst[x * 4 + 3] = src[x * 4 + 3];
+          }
+        }
+      }
+    }
+    slot.colorBuffer.Unmap();
+  } else if (published && slot.withColor) {
+    /* A colour map that failed: no stale colour beside this depth. */
+    g_latestColor = {};
+  }
+  if (published) {
+    g_serial++;
+    if (g_fullSize) {
+      if (g_backlog.size() >= BacklogCap) {
+        g_backlog.erase(g_backlog.begin());
+      }
+      g_backlog.push_back({std::move(depth), slot.withColor ? std::move(color) : LatestColor{}});
+    }
+  }
+  slot.depthMapped = slot.colorMapped = false;
+  slot.state = SlotState::Available;
+}
+
+void complete_slot(size_t slotIdx, bool color, wgpu::MapAsyncStatus status, wgpu::StringView message) {
+  std::lock_guard lock{g_mutex};
+  auto& slot = g_slots[slotIdx];
+  if (status == wgpu::MapAsyncStatus::Success) {
+    (color ? slot.colorMapped : slot.depthMapped) = true;
   } else if (status != wgpu::MapAsyncStatus::CallbackCancelled && status != wgpu::MapAsyncStatus::Aborted) {
     Log.warn("Depth Peek readback mapping failed {}: {}", magic_enum::enum_name(status), message);
   }
-  slot.state = SlotState::Available;
+  if (--slot.pendingMaps <= 0) {
+    publish_slot(slot);
+  }
 }
 } // namespace
 
@@ -340,8 +472,77 @@ bool read_latest(uint16_t x, uint16_t y, uint32_t& z) noexcept {
   return true;
 }
 
+uint32_t copy_latest_color(uint32_t& width, uint32_t& height, uint8_t* out, size_t cap) noexcept {
+  std::lock_guard lock{g_mutex};
+  if (g_latestColor.rgba.empty()) {
+    return 0;
+  }
+  width = g_latestColor.width;
+  height = g_latestColor.height;
+  if (out != nullptr) {
+    std::copy_n(g_latestColor.rgba.data(), std::min(cap, g_latestColor.rgba.size()), out);
+  }
+  return g_serial;
+}
+
+void set_crop(uint32_t x, uint32_t y, uint32_t w, uint32_t h) noexcept {
+  std::lock_guard lock{g_mutex};
+  g_crop = {x, y, w, h};
+}
+
+void latest_origin(uint32_t& x, uint32_t& y) noexcept {
+  std::lock_guard lock{g_mutex};
+  x = g_latest.originX;
+  y = g_latest.originY;
+}
+
+void set_request_tag(uint32_t tag) noexcept {
+  std::lock_guard lock{g_mutex};
+  g_requestTag = tag;
+}
+
+uint32_t next_snapshot() noexcept {
+  std::lock_guard lock{g_mutex};
+  if (g_backlog.empty()) {
+    return 0;
+  }
+  g_latest = std::move(g_backlog.front().depth);
+  g_latestColor = std::move(g_backlog.front().color);
+  g_backlog.erase(g_backlog.begin());
+  g_serial++;
+  return g_latest.tag;
+}
+
+uint32_t latest_tag() noexcept {
+  std::lock_guard lock{g_mutex};
+  return g_latest.tag;
+}
+
+void set_full_size(bool full) noexcept {
+  std::lock_guard lock{g_mutex};
+  g_fullSize = full;
+  g_backlog.clear();
+}
+
+uint32_t copy_latest(uint32_t& width, uint32_t& height, uint32_t* out, size_t cap) noexcept {
+  std::lock_guard lock{g_mutex};
+  if (g_latest.data.empty()) {
+    return 0;
+  }
+  width = g_latest.width;
+  height = g_latest.height;
+  if (out != nullptr) {
+    const size_t n = std::min(cap, g_latest.data.size());
+    for (size_t i = 0; i < n; i++) {
+      out[i] = g_latest.data[i] & 0x00ffffffu;
+    }
+  }
+  return g_serial;
+}
+
 void encode_frame_snapshot(const wgpu::CommandEncoder& cmd, const wgpu::TextureView& depthView,
-                           wgpu::Extent3D sourceSize, uint32_t msaaSamples) noexcept {
+                           const wgpu::Texture& colorTexture, wgpu::Extent3D sourceSize,
+                           uint32_t msaaSamples) noexcept {
   if (!g_enabled) {
     return;
   }
@@ -350,14 +551,26 @@ void encode_frame_snapshot(const wgpu::CommandEncoder& cmd, const wgpu::TextureV
   const auto now = Clock::now();
   {
     std::lock_guard lock{g_mutex};
-    if (!g_snapshotRequested || now < g_nextSnapshotTime) {
+    if (!g_snapshotRequested || (now < g_nextSnapshotTime && !g_fullSize)) {
       return;
     }
     g_snapshotRequested = false;
     g_nextSnapshotTime = now + SnapshotInterval;
   }
 
-  const auto dstSize = vi::configured_fb_size();
+  bool fullSize;
+  uint32_t cropX = 0, cropY = 0, cropW = sourceSize.width, cropH = sourceSize.height;
+  {
+    std::lock_guard lock{g_mutex};
+    fullSize = g_fullSize;
+    if (fullSize && g_crop.w > 0 && g_crop.h > 0 && g_crop.x < sourceSize.width && g_crop.y < sourceSize.height) {
+      cropX = g_crop.x;
+      cropY = g_crop.y;
+      cropW = std::min(g_crop.w, sourceSize.width - cropX);
+      cropH = std::min(g_crop.h, sourceSize.height - cropY);
+    }
+  }
+  const auto dstSize = fullSize ? Vec2<uint32_t>{cropW, cropH} : vi::configured_fb_size();
   if (!depthView || dstSize.x == 0 || dstSize.y == 0 || sourceSize.width == 0 || sourceSize.height == 0) {
     return;
   }
@@ -365,11 +578,19 @@ void encode_frame_snapshot(const wgpu::CommandEncoder& cmd, const wgpu::TextureV
     Log.fatal("Depth Peek from multisampled EFB targets is not supported");
   }
 
-  const Params params = make_params(sourceSize, dstSize);
+  const Params params = fullSize ? Params{.dstWidth = dstSize.x,
+                                          .dstHeight = dstSize.y,
+                                          .srcWidth = sourceSize.width,
+                                          .srcHeight = sourceSize.height,
+                                          .offsetX = static_cast<float>(cropX),
+                                          .offsetY = static_cast<float>(cropY)}
+                                 : make_params(sourceSize, dstSize);
   wgpu::Buffer storageBuffer;
   wgpu::Buffer readbackBuffer;
   wgpu::Buffer paramsBuffer;
+  wgpu::Buffer colorBuffer;
   uint64_t byteSize = 0;
+  uint32_t colorWidth = 0, colorHeight = 0, colorRowBytes = 0;
   {
     std::lock_guard lock{g_mutex};
     auto* slot = find_available_slot(dstSize.x, dstSize.y);
@@ -377,10 +598,55 @@ void encode_frame_snapshot(const wgpu::CommandEncoder& cmd, const wgpu::TextureV
       return;
     }
     slot->state = SlotState::CopySubmitted;
+    slot->tag = g_requestTag;
+    slot->originX = fullSize ? cropX : 0;
+    slot->originY = fullSize ? cropY : 0;
     storageBuffer = slot->storageBuffer;
     readbackBuffer = slot->readbackBuffer;
     paramsBuffer = slot->paramsBuffer;
     byteSize = slot->byteSize;
+    slot->withColor = false;
+    const auto format = colorTexture ? colorTexture.GetFormat() : wgpu::TextureFormat::Undefined;
+    uint32_t pixelBytes = 0;
+    switch (format) {
+    case wgpu::TextureFormat::BGRA8Unorm:
+    case wgpu::TextureFormat::BGRA8UnormSrgb:
+    case wgpu::TextureFormat::RGBA8Unorm:
+    case wgpu::TextureFormat::RGBA8UnormSrgb:
+    case wgpu::TextureFormat::RGB10A2Unorm:
+      pixelBytes = 4;
+      break;
+    case wgpu::TextureFormat::RGBA16Float:
+      pixelBytes = 8;
+      break;
+    default:
+      break;
+    }
+    if (fullSize && colorTexture && pixelBytes == 0 && !g_warnedFormat) {
+      g_warnedFormat = true;
+      Log.warn("Depth Peek: no colour readback from format {}", magic_enum::enum_name(format));
+    }
+    if (fullSize && pixelBytes != 0 && colorTexture.GetSampleCount() == 1 && cropX < colorTexture.GetWidth() &&
+        cropY < colorTexture.GetHeight()) {
+      colorWidth = std::min(cropW, colorTexture.GetWidth() - cropX);
+      colorHeight = std::min(cropH, colorTexture.GetHeight() - cropY);
+      colorRowBytes = (colorWidth * pixelBytes + 255) & ~255u;
+      const uint64_t colorBytes = static_cast<uint64_t>(colorRowBytes) * colorHeight;
+      if (!slot->colorBuffer || slot->colorBuffer.GetSize() != colorBytes) {
+        const wgpu::BufferDescriptor colorDescriptor{
+            .label = "Depth Peek Color Readback Buffer",
+            .usage = wgpu::BufferUsage::MapRead | wgpu::BufferUsage::CopyDst,
+            .size = colorBytes,
+        };
+        slot->colorBuffer = g_device.CreateBuffer(&colorDescriptor);
+      }
+      slot->colorWidth = colorWidth;
+      slot->colorHeight = colorHeight;
+      slot->colorRowBytes = colorRowBytes;
+      slot->colorFormat = format;
+      slot->withColor = slot->colorBuffer != nullptr;
+      colorBuffer = slot->withColor ? slot->colorBuffer : wgpu::Buffer{};
+    }
   }
 
   AURORA_ASSERT(render_worker::is_worker_thread(), "Depth peek queue write must run on the render worker");
@@ -422,6 +688,16 @@ void encode_frame_snapshot(const wgpu::CommandEncoder& cmd, const wgpu::TextureV
   pass.End();
 
   cmd.CopyBufferToBuffer(storageBuffer, 0, readbackBuffer, 0, byteSize);
+
+  if (colorBuffer) {
+    const wgpu::TexelCopyTextureInfo src{.texture = colorTexture, .origin = {.x = cropX, .y = cropY}};
+    const wgpu::TexelCopyBufferInfo dst{
+        .layout = {.offset = 0, .bytesPerRow = colorRowBytes, .rowsPerImage = colorHeight},
+        .buffer = colorBuffer,
+    };
+    const wgpu::Extent3D extent{.width = colorWidth, .height = colorHeight, .depthOrArrayLayers = 1};
+    cmd.CopyTextureToBuffer(&src, &dst, &extent);
+  }
 }
 
 void after_submit() noexcept {
@@ -438,19 +714,29 @@ void after_submit() noexcept {
         continue;
       }
       slot.state = SlotState::MapPending;
+      slot.depthMapped = slot.colorMapped = false;
+      slot.pendingMaps = slot.withColor ? 2 : 1;
       pendingMaps.push_back({
           .slotIdx = i,
           .readbackBuffer = slot.readbackBuffer,
           .byteSize = slot.byteSize,
       });
+      if (slot.withColor) {
+        pendingMaps.push_back({
+            .slotIdx = i,
+            .readbackBuffer = slot.colorBuffer,
+            .byteSize = slot.colorBuffer.GetSize(),
+            .color = true,
+        });
+      }
     }
   }
 
   for (const auto& pending : pendingMaps) {
     pending.readbackBuffer.MapAsync(
         wgpu::MapMode::Read, 0, pending.byteSize, wgpu::CallbackMode::AllowSpontaneous,
-        [slotIdx = pending.slotIdx](wgpu::MapAsyncStatus status, wgpu::StringView message) {
-          complete_slot(slotIdx, status, message);
+        [slotIdx = pending.slotIdx, color = pending.color](wgpu::MapAsyncStatus status, wgpu::StringView message) {
+          complete_slot(slotIdx, color, status, message);
         });
   }
 }

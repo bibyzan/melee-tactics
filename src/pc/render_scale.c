@@ -2,14 +2,17 @@
 /* The internal resolution, for the game's own menus: Melee's 640x480 frame
  * rendered at a multiple, then fitted to the window. In the browser the page
  * picks the starting value (Module.renderScale) and remembers a change in
- * localStorage; natively the launcher's render scale stands until changed
- * here. */
+ * localStorage; the phone apps do the same with their own settings; natively the
+ * launcher's render scale stands until changed here. */
 #include "pc/render_scale.h"
 
 #include <dolphin/vi.h>
 
 #ifdef __EMSCRIPTEN__
 #include <emscripten.h>
+#endif
+#ifdef MELEE_SHELL
+#include "melee_host_internal.h"
 #endif
 
 static float s_scale = -1.0f;
@@ -41,5 +44,9 @@ void pc_set_render_scale(float scale) {
         scale);
 #else
     VISetFrameBufferScale(scale);
+#ifdef MELEE_SHELL
+    /* The phone apps remember it for the next launch, as the page does. */
+    melee_host_render_scale_changed(scale);
+#endif
 #endif
 }

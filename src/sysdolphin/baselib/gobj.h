@@ -96,6 +96,9 @@ u32 HSD_GObj_80390EB8(s32 i);
 void HSD_GObj_803910D8(HSD_GObj*, int);
 u8 HSD_GObj_803912A8(HSD_GObjLibInitDataType*, GObjFuncs*);
 HSD_GObj* GObj_Create(u16 classifier, u8 p_link, u8 priority);
+#ifdef TARGET_PC
+extern bool (*pc_gobj_draw_filter)(HSD_GObj* gobj);
+#endif
 void HSD_GObj_JObjCallback(HSD_GObj* gobj, int arg1);
 void HSD_GObj_80390CD4(HSD_GObj* gobj);
 void HSD_GObj_RunProcs(void);

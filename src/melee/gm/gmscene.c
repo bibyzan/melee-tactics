@@ -12,6 +12,7 @@
 #include "gmmain_lib.h"
 #include "gmscdata.h"
 #include <melee/tactics/tactics.h>
+#include <melee/tactics/tacticsicons.h>
 #include <dolphin/os/OSThread.h>
 #include <melee/db/db.h>
 #include <melee/if/ifcoget.h>
@@ -324,7 +325,7 @@ static bool gm_RunSimTick(void (*on_frame)(void), struct gm_80479D58_t* temp_r25
      * and velocities while the next three inputs are chosen. */
     if (gm_GetCurrentGameMode() == GM_TACTICS) {
         tactics_MatchFrame();
-        if (tactics_IsPlanning()) {
+        if (tactics_IsPlanning() || tactics_BakeFrozen()) {
             temp_r25->unk_10.unk_28 |= 0x82FFFAULL;
         }
     }

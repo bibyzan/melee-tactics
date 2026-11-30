@@ -31,7 +31,11 @@
 
 enum {
     RESEND_POLLS = 60,
-    VERSION = 1,
+    /* Bumped whenever the two sides could disagree: 2 binds atan2f, acosf,
+     * asinf, expf and powf to Melee's own on every platform, and logf to
+     * musl's (src/pc/libm/pc_trig.h); 3 offers a smash and a special at
+     * every neutral break (the picks are read by index). */
+    VERSION = 3,
     NONE_PICK = 0xFF,
     SALT = 16,
     HASH = 32,
@@ -52,6 +56,11 @@ typedef struct Break {
 
 static struct {
     bool on, host, lobby_done, hello_sent, got_hello, desync;
+    /* The link was open at some point: a close after is the other player
+     * leaving, a close before is a lobby that could not be reached. */
+    bool was_open;
+    /* The other player's game runs another protocol or simulation. */
+    bool other_version;
     int my_ckind, their_ckind;
     u32 seed;
     Break brk;
@@ -191,7 +200,8 @@ static void onMessage(const u8* m, int len)
             return;
         }
         if (m[1] != VERSION) {
-            setStatus("The other player runs another version");
+            N.other_version = true;
+            setStatus("Different game versions: both need to update");
             return;
         }
         N.their_ckind = m[2];
@@ -271,12 +281,20 @@ void tactics_NetPoll(void)
     while ((len = pc_link_recv(m, sizeof m)) > 0) {
         onMessage(m, len);
     }
+    if (s == PC_LINK_OPEN) {
+        N.was_open = true;
+    }
     if (s == PC_LINK_CLOSED) {
-        setStatus("The other player left");
+        setStatus(N.was_open ? "The other player left"
+                  : N.host   ? "Could not reach the lobby server"
+                             : "That lobby is gone or already full");
     } else if (s == PC_LINK_CONNECTING) {
         setStatus(N.host ? "Waiting for an opponent to join..." : "Joining...");
+    } else if (N.other_version) {
+        /* Kept: nothing past this point can work. */
     } else if (s == PC_LINK_OPEN && !N.hello_sent) {
-        setStatus("Opponent here! Pick your fighter and press READY");
+        setStatus(N.got_hello ? "Your opponent is ready! Press READY"
+                              : "Opponent here! Pick your fighter and press READY");
     }
     /* Both commits in: the reveal can go. */
     if (N.brk.sent_commit && N.brk.got_commit && !N.brk.sent_reveal) {
@@ -404,6 +422,21 @@ bool tactics_NetTheirPick(int* pick)
 bool tactics_NetWaiting(void)
 {
     return N.brk.sent_commit && !N.brk.got_reveal;
+}
+
+bool tactics_NetTheyReady(void)
+{
+    return N.on && N.got_hello;
+}
+
+bool tactics_NetOtherVersion(void)
+{
+    return N.on && N.other_version;
+}
+
+bool tactics_NetDesynced(void)
+{
+    return N.on && N.desync;
 }
 
 bool tactics_NetTheyCommitted(void)

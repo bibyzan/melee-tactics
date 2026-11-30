@@ -4,9 +4,10 @@
 #include <dolphin/pad.h>
 #include <string.h>
 
-/* The browser page draws its own controls around the game and feeds them
- * through pc_touch_set_pad (platforms/browser/main.c), so it takes the pad
- * but not the in-game touch layout below. */
+/* The browser page and the phone apps (iOS, Android) draw their own controls
+ * around the game and feed them through pc_touch_set_pad (platforms/browser/
+ * main.c, platforms/shell/melee_host.c), so they take the pad but not the
+ * in-game touch layout below. */
 #if defined(__ANDROID__) || defined(__APPLE__) || defined(TARGET_OS_IPHONE) || defined(__EMSCRIPTEN__)
 #include <pthread.h>
 #include <SDL3/SDL_events.h>
@@ -47,6 +48,9 @@ void pc_touch_set_active(bool active) {
 }
 
 bool pc_touch_get_status(PADStatus* out) {
+#if defined(MELEE_SHELL)
+    static int s_idle_reads;
+#endif
     pthread_mutex_lock(&s_touch_lock);
     if (!s_touch_active) {
         pthread_mutex_unlock(&s_touch_lock);
@@ -55,6 +59,26 @@ bool pc_touch_get_status(PADStatus* out) {
     *out = s_touch_status;
     out->button |= s_latched_buttons;
     s_latched_buttons = 0;
+#if defined(MELEE_SHELL)
+    /* The phone apps' on-screen buttons share port 1 with a real controller.
+     * Once nothing on screen is held, and the game has seen the release for a
+     * couple of reads, the virtual pad steps aside so the controller drives
+     * the port again; the next touch takes it back. */
+    if (out->button == 0 && out->stickX == 0 && out->stickY == 0 && out->substickX == 0 &&
+        out->substickY == 0 && out->triggerLeft == 0 && out->triggerRight == 0)
+    {
+        if (++s_idle_reads > 2) {
+            s_idle_reads = 0;
+            s_touch_active = false;
+            memset(&s_touch_status, 0, sizeof(s_touch_status));
+            PADClearVirtualStatus(0);
+            pthread_mutex_unlock(&s_touch_lock);
+            return false;
+        }
+    } else {
+        s_idle_reads = 0;
+    }
+#endif
     pthread_mutex_unlock(&s_touch_lock);
     return true;
 }
@@ -74,7 +98,9 @@ static struct {
 } s_touch_tracker = {-1, 0.0f, 0.0f, false};
 
 void pc_touch_event(const SDL_Event* e) {
-#ifdef __EMSCRIPTEN__
+    /* The browser page and the phone apps draw their own controls around
+     * the game and feed them through pc_touch_set_pad. */
+#if defined(__EMSCRIPTEN__) || defined(MELEE_SHELL)
     (void)e;
     return;
 #endif

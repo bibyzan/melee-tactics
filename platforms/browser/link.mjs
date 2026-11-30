@@ -108,7 +108,7 @@ function openSession({ room, host, name, open = true, iceServers, log, forceRela
     const msg = JSON.parse(event.data);
     try {
       if (msg.type === 'peer' && forceRelay) {
-        useRelay(true, 'asked for with ?relay=1');
+        useRelay(true, 'the default; ?direct=1 tries a direct channel first');
       } else if (msg.type === 'peer') {
         waitForDirect();
         if (host) {

@@ -74,6 +74,7 @@ extern "C" {
 #define GX_AURORA_LOAD_COPY_DEST 0x0037
 
 #define GX_AURORA_REQUEST_DEPTH_SNAPSHOT 0x0038
+#define GX_AURORA_REQUEST_TAGGED_DEPTH_SNAPSHOT 0x003B
 
 #define GX_AURORA_BEGIN_OFFSCREEN 0x0039
 
@@ -183,6 +184,56 @@ void GXCreateFrameBuffer(u32 width, u32 height);
  * Must be called after GXCreateFrameBuffer() to resume normal rendering.
  */
 void GXRestoreFrameBuffer(void);
+
+/**
+ * Copy the latest depth snapshot of the EFB (24-bit GX depth per pixel, at the
+ * configured framebuffer size, row by row) into out, up to cap values.
+ * Snapshots arrive a few frames after they are asked for
+ * (GXAuroraRequestDepthSnapshot); the returned serial (0 before the first)
+ * tells a new one from the last.
+ */
+u32 GXAuroraDepthSnapshot(u32* width, u32* height, u32* out, u32 cap);
+
+/**
+ * Ask for a depth snapshot of the frame being drawn (taken as it is drawn,
+ * arriving a few frames later under a new serial).
+ */
+void GXAuroraRequestDepthSnapshot(void);
+
+/**
+ * In full-size mode, snapshot (depth and colour) only this box of the frame;
+ * w == 0 for all of it. GXAuroraDepthSnapshotOrigin gives where the latest
+ * snapshot's box starts.
+ */
+void GXAuroraDepthSnapshotCrop(u32 x, u32 y, u32 w, u32 h);
+void GXAuroraDepthSnapshotOrigin(u32* x, u32* y);
+
+/**
+ * Ask for a snapshot of the frame being drawn, carrying tag (in the stream,
+ * with this frame's drawing), so a reader can tell it from older ones still
+ * in flight; the latest snapshot's tag.
+ */
+void GXAuroraRequestTaggedDepthSnapshot(u32 tag);
+u32 GXAuroraLatestDepthSnapshotTag(void);
+/**
+ * With full-size snapshots, each one finished is kept until taken: this makes
+ * the oldest not yet taken the one GXAuroraDepthSnapshot and
+ * GXAuroraColorSnapshot read, and returns its tag (0: none waiting).
+ */
+u32 GXAuroraNextDepthSnapshot(void);
+
+/**
+ * Take depth snapshots at the render target's own resolution (true) or the
+ * logical framebuffer's (false, the default, which GXPeekZ addresses).
+ */
+void GXAuroraDepthSnapshotFullSize(bool full);
+
+/**
+ * The colour of the frame the latest full-size depth snapshot was taken of,
+ * as RGBA8 at the render target's size, into out (up to cap bytes). Returns
+ * that snapshot's serial (the depth's), 0 when there is no colour.
+ */
+u32 GXAuroraColorSnapshot(u32* width, u32* height, u8* out, u32 cap);
 
 #if __cplusplus
 }

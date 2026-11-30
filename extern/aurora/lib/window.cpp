@@ -151,6 +151,17 @@ bool targets_primary_window(const SDL_Event* event) noexcept {
   return eventWindow == nullptr || eventWindow == g_window;
 }
 
+/* The window pause stops the game clock, and only sync_paused() lifts it,
+ * from an event the game handles in a frame. A paused clock runs no frames,
+ * so coming back from the background could leave the game waiting on its
+ * own clock for good. When the surface or the window comes back, lift it
+ * here; sync_paused() still reports AURORA_UNPAUSED on the next frame. */
+static void lift_window_pause() noexcept {
+  if (g_window != nullptr && !is_paused()) {
+    time::internal::set_pause_reason(time::internal::PauseReason::Window, false);
+  }
+}
+
 bool SDLCALL lifecycle_event_watch(void*, SDL_Event* event) {
   if (targets_primary_window(event)) {
     switch (event->type) {
@@ -162,6 +173,7 @@ bool SDLCALL lifecycle_event_watch(void*, SDL_Event* event) {
     case SDL_EVENT_WINDOW_RESTORED:
       g_backgrounded.store(false, std::memory_order_relaxed);
       time::internal::set_pause_reason(time::internal::PauseReason::Background, false);
+      lift_window_pause();
       break;
 #endif
     default:
@@ -563,6 +575,14 @@ bool is_presentable() noexcept {
 void set_surface_ready(bool ready) noexcept {
   g_surfaceReady.store(ready, std::memory_order_release);
   time::internal::set_pause_reason(time::internal::PauseReason::Surface, !ready);
+  /* The game thread may have seen the surface not ready a moment ago and be
+   * asleep in SDL_WaitEvent (poll_events, while paused). Readiness arrives by
+   * JNI, not as an SDL event, so wake it: otherwise it sleeps until some
+   * unrelated event, which on a menu with no input may be never. */
+  if (ready && g_window != nullptr) {
+    lift_window_pause();
+    push_custom_event(CustomEvent::RefreshSurface);
+  }
 }
 
 SurfaceLock::SurfaceLock() noexcept {
@@ -646,6 +666,11 @@ void set_background_input(bool value) { SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACK
 } // namespace aurora::window
 
 #if defined(SDL_PLATFORM_ANDROID)
+/* The game window's surface is there to draw on (AuroraSurface.syncReady). */
+extern "C" bool aurora_android_surface_ready(void) {
+  return aurora::window::g_surfaceReady.load(std::memory_order_acquire);
+}
+
 extern "C" JNIEXPORT void JNICALL Java_dev_encounter_aurora_AuroraSurface_nativeSetSurfaceReady(JNIEnv*, jclass,
                                                                                                 jboolean ready) {
   aurora::window::set_surface_ready(ready == JNI_TRUE);

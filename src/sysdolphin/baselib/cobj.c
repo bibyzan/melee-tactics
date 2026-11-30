@@ -85,6 +85,12 @@ void HSD_CObjEraseScreen(HSD_CObj* cobj, s32 enable_color, s32 enable_alpha,
         f32 s = pc_widescreen_cobj_scale(cobj);
         pc_widescreen_widen(s, 0.5f * (left_res + right_res), &left_res,
                             &right_res);
+        /* Taller (mode 3): the clear reaches the frame's new top and bottom. */
+        s = pc_widescreen_cobj_vscale(cobj);
+        if (s > 1.0f) {
+            pc_widescreen_extend(s, pc_widescreen_cobj_top(cobj), &top_res,
+                                 &bottom_res);
+        }
     }
 #endif
     HSD_EraseRect(top_res, bottom_res, left_res, right_res, -z_val,
@@ -320,6 +326,10 @@ static bool setupNormalCamera(HSD_CObj* cobj)
         } else {
             p[0][2] /= s;
         }
+        /* A frame taller than the original (mode 3) shows more above and
+         * below the picture, which stays where the host put it. */
+        pc_widescreen_extend_projection(pc_widescreen_cobj_vscale(cobj),
+                                        pc_widescreen_cobj_top(cobj), p);
     }
 #endif
     GXSetProjection(p, projection_type);

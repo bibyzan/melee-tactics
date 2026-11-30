@@ -217,6 +217,12 @@ void tactics_NetSendPick(int pick, u32 sum);
 bool tactics_NetTheirPick(int* pick);
 /// The other side has committed its pick for this break.
 bool tactics_NetTheyCommitted(void);
+/* The other player has pressed READY in the lobby (their hello arrived). */
+bool tactics_NetTheyReady(void);
+/* The other player's game is another version: a match cannot work. */
+bool tactics_NetOtherVersion(void);
+/* A break's checksums disagreed: the two games no longer show one fight. */
+bool tactics_NetDesynced(void);
 /// This side has committed and the other side's reveal is still out.
 bool tactics_NetWaiting(void);
 

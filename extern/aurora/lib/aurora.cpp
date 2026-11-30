@@ -1,5 +1,6 @@
 #include <aurora/aurora.h>
 #include <aurora/time.hpp>
+#include <atomic>
 #include <cmath>
 
 #ifdef AURORA_ENABLE_GX
@@ -38,6 +39,7 @@ uint32_t g_sdlCustomEventsStart;
 char g_gameName[4];
 
 namespace {
+std::atomic_bool g_offscreen = false;
 constexpr Module Log{"aurora"};
 
 #ifdef AURORA_ENABLE_GX
@@ -351,7 +353,7 @@ void end_frame() noexcept {
     auto surfaceStatus = wgpu::SurfaceGetCurrentTextureStatus::Error;
     {
       window::SurfaceLock surfaceLock;
-      if (window::is_presentable() && g_surface) {
+      if (!g_offscreen.load(std::memory_order_acquire) && window::is_presentable() && g_surface) {
         ZoneScopedN("Acquire texture");
         wgpu::SurfaceTexture surfaceTexture;
         g_surface.GetCurrentTexture(&surfaceTexture);
@@ -478,7 +480,7 @@ void end_frame() noexcept {
         Log.warn("Surface present failed");
         webgpu::release_surface();
       }
-    } else if (g_surface) {
+    } else if (g_surface && !g_offscreen.load(std::memory_order_acquire)) {
       switch (surfaceStatus) {
       case wgpu::SurfaceGetCurrentTextureStatus::Timeout:
         Log.warn("Surface texture acquisition timed out");
@@ -542,6 +544,7 @@ AuroraInfo aurora_initialize(int argc, char* argv[], const AuroraConfig* config)
 void aurora_shutdown() { aurora::shutdown(); }
 const AuroraEvent* aurora_update() { return aurora::update(); }
 bool aurora_begin_frame() { return aurora::begin_frame(); }
+void aurora_set_offscreen(bool offscreen) { aurora::g_offscreen.store(offscreen, std::memory_order_release); }
 void aurora_end_frame() { aurora::end_frame(); }
 AuroraBackend aurora_get_backend() { return aurora::g_config.desiredBackend; }
 const AuroraBackend* aurora_get_available_backends(size_t* count) {

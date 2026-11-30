@@ -1,0 +1,4 @@
+framework module MeleeCore {
+    header "melee_host.h"
+    export *
+}

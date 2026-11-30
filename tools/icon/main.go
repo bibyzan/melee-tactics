@@ -6,6 +6,7 @@
 // themselves.
 //
 //	go run ./tools/icon platforms/browser/icons
+//	go run tools/icon/main.go platforms/ios/MeleeTactics/Assets.xcassets/AppIcon.appiconset ios
 package main
 
 import (
@@ -136,10 +137,16 @@ func main() {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		panic(err)
 	}
-	for _, out := range []struct {
+	type icon struct {
 		name string
 		size int
-	}{{"apple-touch-icon.png", 180}, {"icon-192.png", 192}, {"icon-512.png", 512}, {"favicon-32.png", 32}} {
+	}
+	outs := []icon{{"apple-touch-icon.png", 180}, {"icon-192.png", 192}, {"icon-512.png", 512}, {"favicon-32.png", 32}}
+	// The iOS app's asset catalog takes one 1024px icon.
+	if len(os.Args) > 2 && os.Args[2] == "ios" {
+		outs = []icon{{"icon-1024.png", 1024}}
+	}
+	for _, out := range outs {
 		f, err := os.Create(filepath.Join(dir, out.name))
 		if err != nil {
 			panic(err)

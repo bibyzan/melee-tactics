@@ -160,6 +160,12 @@ static inline void render_gobj(HSD_GObj* cur, int i)
 }
 
 /// GObj_SetTextureCamera
+#ifdef TARGET_PC
+/* While set, only the gobjs it accepts are drawn by HSD_GObj_80390ED0: a
+ * camera that draws its links in more than one pass (the HUD, ifall.c). */
+bool (*pc_gobj_draw_filter)(HSD_GObj* gobj);
+#endif
+
 void HSD_GObj_80390ED0(HSD_GObj* gobj, u32 mask)
 {
     s32 i = 0;
@@ -174,7 +180,14 @@ void HSD_GObj_80390ED0(HSD_GObj* gobj, u32 mask)
                     for (cur = HSD_GObjGXLinkHead[j]; cur != NULL;
                          cur = cur->next_gx)
                     {
-                        if (cur->render_cb != NULL) {
+#ifdef TARGET_PC
+                        if (cur->render_cb != NULL &&
+                            (pc_gobj_draw_filter == NULL ||
+                             pc_gobj_draw_filter(cur)))
+#else
+                        if (cur->render_cb != NULL)
+#endif
+                        {
                             render_gobj(cur, i);
                         }
                     }

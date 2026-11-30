@@ -41,6 +41,35 @@ if (IOS OR CMAKE_SYSTEM_NAME STREQUAL "iOS")
     set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
 endif ()
 add_subdirectory(extern/aurora EXCLUDE_FROM_ALL)
+# The phone apps are native shells around the game, as the browser page is in a
+# browser: Swift on iOS (platforms/ios, the game as MeleeCore.framework,
+# configured by platforms/ios/build_core.sh) and Kotlin on Android
+# (platforms/android, libmelee.so, configured by platforms/android/build.sh).
+# platforms/shell/melee_host.c takes the place of the desktop's plan_ui.c and
+# link.c.
+option(MELEE_SHELL "Build the game for the Melee Tactics phone app (iOS or Android)" OFF)
+set(MELEE_IOS_SHELL OFF)
+set(MELEE_ANDROID_SHELL OFF)
+if (MELEE_SHELL AND (IOS OR CMAKE_SYSTEM_NAME STREQUAL "iOS"))
+    set(MELEE_IOS_SHELL ON)
+elseif (MELEE_SHELL AND ANDROID)
+    set(MELEE_ANDROID_SHELL ON)
+elseif (MELEE_SHELL)
+    message(FATAL_ERROR "MELEE_SHELL is for iOS and Android builds")
+endif ()
+if (MELEE_IOS_SHELL AND CMAKE_OSX_SYSROOT MATCHES "[Ss]imulator")
+    # Dawn is only published prebuilt for iOS devices; relabel it for the
+    # simulator, which runs the same arm64 code (tools/ios_sim_retarget.py).
+    include(FetchContent)
+    FetchContent_GetProperties(dawn_prebuilt)
+    if (dawn_prebuilt_POPULATED)
+        file(GLOB_RECURSE _dawn_archives "${dawn_prebuilt_SOURCE_DIR}/*.a")
+        find_package(Python3 REQUIRED COMPONENTS Interpreter)
+        execute_process(COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tools/ios_sim_retarget.py" ${_dawn_archives}
+                COMMAND_ERROR_IS_FATAL ANY)
+    endif ()
+endif ()
 # FP determinism for netplay: no fused multiply-add anywhere game logic can
 # reach (AArch64 emits fmadd by default), no platform trig (see
 # src/pc/libm/pc_trig.h). aurora_mtx is C and used by collision, so it gets
@@ -197,6 +226,7 @@ set(PC_SOURCES
         src/pc/os.c
         src/pc/region.c
         src/pc/render_scale.c
+        src/pc/move_icons.c
         src/pc/plan_ui.c
         src/pc/slp.c
         src/pc/slp_format.c
@@ -245,6 +275,8 @@ set(PC_SOURCES
         # Vendored musl trig: platform libm differs by an ULP between targets,
         # which is a cross-platform desync (docs/netcode-plan.md section 5).
         src/pc/libm/pc_atanf.c
+        src/pc/libm/pc_logf.c
+        src/pc/libm/pc_logf_data.c
         src/pc/libm/pc_cosdf.c
         src/pc/libm/pc_cosf.c
         src/pc/libm/pc_perturb.c
@@ -259,7 +291,19 @@ set(PC_SOURCES
 if (IOS OR CMAKE_SYSTEM_NAME STREQUAL "iOS")
     list(APPEND PC_SOURCES src/pc/ios_dialog.m)
 endif ()
+if (MELEE_SHELL)
+    # The app shows the picks, the fighter grid and the link itself, the way
+    # the browser page does (platforms/shell/melee_host.c).
+    list(REMOVE_ITEM PC_SOURCES src/pc/plan_ui.c src/pc/link.c)
+    list(APPEND PC_SOURCES platforms/shell/melee_host.c platforms/shell/melee_host.h)
+    if (MELEE_ANDROID_SHELL)
+        # The Kotlin app's half, through JNI.
+        list(APPEND PC_SOURCES platforms/android/shell/melee_jni.c)
+    endif ()
+endif ()
 if (ANDROID)
+    add_library(melee SHARED ${PC_SOURCES})
+elseif (MELEE_IOS_SHELL)
     add_library(melee SHARED ${PC_SOURCES})
 else ()
     add_executable(melee ${PC_SOURCES})
@@ -272,7 +316,25 @@ target_compile_options(melee PRIVATE
         $<$<AND:$<COMPILE_LANGUAGE:C>,$<NOT:$<BOOL:${WIN32}>>,$<NOT:$<BOOL:${ANDROID}>>,$<NOT:$<BOOL:${APPLE}>>>:-fno-pie>
         $<$<BOOL:${ANDROID}>:-march=armv8-a+crc+crypto>
         $<$<BOOL:${ANDROID}>:-mtune=cortex-a73>)
-target_link_libraries(melee PRIVATE melee_game aurora::main ${MELEE_CRYPTO_LIBS} ${MELEE_NETWORK_LIBS})
+if (MELEE_IOS_SHELL)
+    # The app's main (Swift) starts SDL through MeleeCoreRunApp, so aurora's
+    # main() is left out.
+    target_link_libraries(melee PRIVATE melee_game ${AURORA_SDL3_TARGET} ${MELEE_CRYPTO_LIBS} ${MELEE_NETWORK_LIBS})
+    # SDL_MAIN_HANDLED: main.c's main stays aurora_main (aurora/main.h)
+    # instead of SDL's SDL_main with SDL's own main() beside it.
+    target_compile_definitions(melee PRIVATE MELEE_SHELL=1 MELEE_IOS_SHELL=1 SDL_MAIN_HANDLED=1)
+    target_include_directories(melee PRIVATE platforms/shell)
+else ()
+    target_link_libraries(melee PRIVATE melee_game aurora::main ${MELEE_CRYPTO_LIBS} ${MELEE_NETWORK_LIBS})
+    if (MELEE_ANDROID_SHELL)
+        # SDLActivity calls main.c's main (SDL_main) as on every Android build.
+        target_compile_definitions(melee PRIVATE MELEE_SHELL=1 MELEE_ANDROID_SHELL=1)
+        target_include_directories(melee PRIVATE platforms/shell)
+    endif ()
+endif ()
+
+# The move icons are PNGs (src/pc/move_icons.c); aurora brings zlib.
+target_link_libraries(melee PRIVATE ZLIB::ZLIB)
 
 if (IOS OR CMAKE_SYSTEM_NAME STREQUAL "iOS")
     target_link_libraries(melee PRIVATE
@@ -393,7 +455,32 @@ if (NOT WIN32 AND NOT APPLE)
 endif()
 
 set_target_properties(melee PROPERTIES OUTPUT_NAME melee)
-if (IOS OR CMAKE_SYSTEM_NAME STREQUAL "iOS")
+if (MELEE_IOS_SHELL)
+    # @-variables now, ${}-variables when CMake writes the framework.
+    if (CMAKE_OSX_SYSROOT MATCHES "[Ss]imulator")
+        set(MELEE_IOS_PLATFORM iPhoneSimulator)
+    else ()
+        set(MELEE_IOS_PLATFORM iPhoneOS)
+    endif ()
+    configure_file(platforms/ios/core/Info.plist.in "${CMAKE_CURRENT_BINARY_DIR}/MeleeCore-Info.plist.in" @ONLY)
+    set_target_properties(melee PROPERTIES
+        OUTPUT_NAME MeleeCore
+        FRAMEWORK TRUE
+        FRAMEWORK_VERSION A
+        MACOSX_FRAMEWORK_IDENTIFIER com.benrasmussen.meleetactics.core
+        MACOSX_FRAMEWORK_BUNDLE_VERSION 1
+        MACOSX_FRAMEWORK_SHORT_VERSION_STRING 1.0
+        PUBLIC_HEADER platforms/shell/melee_host.h
+        MACOSX_FRAMEWORK_INFO_PLIST "${CMAKE_CURRENT_BINARY_DIR}/MeleeCore-Info.plist.in"
+        INSTALL_NAME_DIR "@rpath"
+        BUILD_WITH_INSTALL_NAME_DIR ON)
+    # Swift imports the framework as a module.
+    add_custom_command(TARGET melee POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:melee>/Modules"
+        COMMAND ${CMAKE_COMMAND} -E copy "${CMAKE_CURRENT_SOURCE_DIR}/platforms/ios/core/module.modulemap"
+            "$<TARGET_FILE_DIR:melee>/Modules/module.modulemap"
+        VERBATIM)
+elseif (IOS OR CMAKE_SYSTEM_NAME STREQUAL "iOS")
     set_target_properties(melee PROPERTIES
         MACOSX_BUNDLE TRUE
         MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/platforms/ios/Info.plist"

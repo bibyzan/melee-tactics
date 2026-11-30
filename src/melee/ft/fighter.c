@@ -1,3 +1,4 @@
+#include <string.h>
 #include "fighter.h"
 #include <melee/tactics/tactics.h>
 
@@ -1799,11 +1800,20 @@ static void Fighter_Spaghetti_8006AD10_Inner1(Fighter* fp)
     }
 }
 
+bool (*pc_fighter_input_mute)(Fighter_GObj* gobj);
+
 void Fighter_Spaghetti_8006AD10(Fighter_GObj* gobj)
 {
     Fighter* fp = GET_FIGHTER(gobj);
     float tempf1;
     float tempf0;
+
+    /* PC: a fighter the port is driving itself (the move icon bake) takes
+     * no input from its pad or its CPU: sticks centred, nothing held. */
+    if (pc_fighter_input_mute != NULL && pc_fighter_input_mute(gobj)) {
+        memset(&fp->input, 0, sizeof fp->input);
+        return;
+    }
 
     if (!fp->x221F_b3) {
         if (!fp->x2224_b2) {

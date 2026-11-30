@@ -1130,12 +1130,12 @@ static std::filesystem::path pc_resources_path() {
     const char* base = SDL_GetBasePath();
     std::filesystem::path p = std::filesystem::path(base ? base : ".");
     std::error_code ec;
-    if (std::filesystem::exists(p / "resources", ec) && !ec)
-        return p / "resources";
+    if (std::filesystem::exists(p / PC_RESOURCES_DIR, ec) && !ec)
+        return p / PC_RESOURCES_DIR;
     return p;
 #else
     const char* base = SDL_GetBasePath();
-    return std::filesystem::path(base ? base : ".") / "resources";
+    return std::filesystem::path(base ? base : ".") / PC_RESOURCES_DIR;
 #endif
 }
 

@@ -14,5 +14,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "melee-android"
+rootProject.name = "melee-tactics-android"
 include ':app'

@@ -48,6 +48,13 @@ A break only waits for the players who have a choice. If only the CPU has one, i
 
 The menus offer normals, aerials, grabs with a throw, and each character's specials (Zelda and Sheik cannot transform). Ice Climbers are left out until the partner can share the controller policy.
 
+## Play on iPhone and iPad
+
+`platforms/ios` is a native Swift app with the same features as the browser page: the on-screen
+controls, the tappable picks and fighter grid, and online play through the same lobby server, so
+a phone can play a browser. Open `platforms/ios/MeleeTactics.xcodeproj` in Xcode and run it. The
+setup is in [platforms/ios/README.md](platforms/ios/README.md).
+
 ## Play online in the browser
 
 One Docker image serves the browser build (`platforms/browser`, WebGPU) and the small server in `server/` that pairs two players. Each player loads their own disc in the page. Nothing from the disc is in the image or goes over the network.
@@ -61,7 +68,7 @@ Open `http://localhost:8080` and choose your disc. The page keeps a copy in the 
 
 How it stays in sync: both browsers run the same match from a seed the host picks, so the only thing sent is the picks. The server lists open lobbies (`/lobbies`) and introduces the two browsers over a WebSocket (`/ws`). They then talk directly over a WebRTC data channel, so the server is out of the match. A pick is sent as a hash first and revealed only once both sides have committed, so neither side can see the other's pick early. Each break also compares a checksum of the fight to catch a desync.
 
-The page needs a secure origin for its threads. `localhost` works over plain HTTP. Another machine on the LAN needs HTTPS: start the server with `TLS_CERT` and `TLS_KEY`, for example a certificate from `mkcert`. On fly.io (`fly.toml`), fly's proxy provides HTTPS. Keep one machine there, because rooms live in the server's memory. `ICE_SERVERS` adds TURN for players behind strict NATs.
+The page needs a secure origin for its threads. `localhost` works over plain HTTP. Another machine on the LAN needs HTTPS: start the server with `TLS_CERT` and `TLS_KEY`, for example a certificate from `mkcert`. On fly.io (`fly.toml`), fly's proxy provides HTTPS. Keep one machine there, because rooms live in the server's memory. `ICE_SERVERS` adds TURN for players behind strict NATs. `APPLE_APP_IDS` (`TEAMID.bundle-id`) lets invite links open the iOS app.
 
 For local testing, `DEV_DISC=/path/in/container.iso`, with the image mounted read-only, lets the page stream the disc (`?dev_disc=1`) instead of asking for it in every tab. Native builds can play each other the same way over TCP with `MELEE_LINK_LISTEN=<port>` and `MELEE_LINK_CONNECT=<host:port>`.
 

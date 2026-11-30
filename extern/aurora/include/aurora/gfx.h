@@ -33,6 +33,9 @@ float aurora_get_fps();
 
 void aurora_enable_vsync(bool enabled);
 bool aurora_vsync_enabled(void);
+/* Render frames without showing them (true): nothing is presented, so frames
+ * are not held to the display's refresh. The screen keeps its last frame. */
+void aurora_set_offscreen(bool offscreen);
 
 /* Blocks up to max_wait_ms while queued pipelines compile -- without worker
  * threads, compiles them on the calling thread for about that long instead --

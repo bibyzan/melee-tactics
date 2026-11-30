@@ -171,8 +171,52 @@ bool ifAll_IsHUDHidden(void)
     return hidden;
 }
 
+#ifdef TARGET_PC
+/* The HUD camera draws the damage and stocks (process link 15) and the
+ * centre-screen splashes, Ready/GO and GAME! (link 14, if_2F6E.c). */
+static bool hudStripOnly(HSD_GObj* gobj)
+{
+    return gobj->p_link != 0xE;
+}
+
+static bool hudSplashOnly(HSD_GObj* gobj)
+{
+    return gobj->p_link == 0xE;
+}
+
+/* With the HUD in its own strip (widescreen.h), the splashes still belong
+ * over the fight: two passes, the second placed with the picture. */
+static void drawHudApart(HSD_GObj* gobj)
+{
+    HSD_CObj* cobj = GET_COBJ(gobj);
+    /* The move-icon bake draws its fighter alone (tacticsicons.c). */
+    if (pc_gobj_draw_filter != NULL) {
+        return;
+    }
+    pc_gobj_draw_filter = hudStripOnly;
+    if (HSD_CObjSetCurrent(cobj)) {
+        HSD_GObj_80390ED0(gobj, 0x7);
+        HSD_CObjEndCurrent();
+    }
+    HSD_CObjClearFlags(cobj, PC_COBJ_HUD);
+    pc_gobj_draw_filter = hudSplashOnly;
+    if (HSD_CObjSetCurrent(cobj)) {
+        HSD_GObj_80390ED0(gobj, 0x7);
+        HSD_CObjEndCurrent();
+    }
+    HSD_CObjSetFlags(cobj, PC_COBJ_HUD);
+    pc_gobj_draw_filter = NULL;
+}
+#endif
+
 static void fn_802F36B8(HSD_GObj* gobj, int unused)
 {
+#ifdef TARGET_PC
+    if (!ifAll_IsHUDHidden() && pc_widescreen_hud_apart()) {
+        drawHudApart(gobj);
+        return;
+    }
+#endif
     if (!ifAll_IsHUDHidden()) {
         if (HSD_CObjSetCurrent(GET_COBJ(gobj))) {
             HSD_GObj_80390ED0(gobj, 0x7);
@@ -246,6 +290,10 @@ void ifAll_802F390C(void)
         HSD_CObjDesc* desc = DP(HSD_CObjDesc, DP(struct SceneCameraDesc, sp14->cameras)[0].desc);
         HSD_GObj* gobj = GObj_Create(0x13, 0x14, 0);
         HSD_CObj* cobj = lb_80013B14(&desc->perspective);
+#ifdef TARGET_PC
+        /* In a phone's tall frame the HUD has its own strip (widescreen.h). */
+        HSD_CObjSetFlags(cobj, PC_COBJ_HUD);
+#endif
         HSD_GObjObject_80390A70(gobj, HSD_GObj_CameraKind, cobj);
         GObj_SetupGXLinkMax(gobj, fn_802F36B8, 8);
         gobj->gxlink_prios = 0xD00;

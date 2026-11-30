@@ -4,7 +4,8 @@
 #include "pc/plan_ui.h"
 
 bool pc_plan_ui(bool visible, const char* title, const char* sub, const char* const* labels,
-                int count, int cursor) {
+                const char* const* icons, int count, int cursor) {
+    (void)icons;
     (void)visible;
     (void)title;
     (void)sub;
@@ -12,6 +13,11 @@ bool pc_plan_ui(bool visible, const char* title, const char* sub, const char* co
     (void)count;
     (void)cursor;
     return false;
+}
+
+void pc_menu_status(const char* text, int tone) {
+    (void)text;
+    (void)tone;
 }
 
 void pc_fighter_ui(int mode, int p1, int p2, const char* const* rows, int count) {

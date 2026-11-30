@@ -6,6 +6,7 @@ import android.util.Log;
 import android.view.Surface;
 import android.view.SurfaceHolder;
 
+import org.libsdl.app.SDLActivity;
 import org.libsdl.app.SDLSurface;
 
 public class AuroraSurface extends SDLSurface {
@@ -28,12 +29,29 @@ public class AuroraSurface extends SDLSurface {
         super.surfaceDestroyed(holder);
     }
 
+    /* A rotation is a size change on the same native window: the game's
+     * surface stays and is reconfigured at the new size (an SDL resize).
+     * Marking it not ready would have aurora release it and make a new
+     * Vulkan surface for the same window while Dawn still holds the old one,
+     * which fails with VK_ERROR_NATIVE_WINDOW_IN_USE_KHR, a fatal device
+     * loss. Only a surface that was not ready yet waits here. */
     @Override
     public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
-        nativeSetSurfaceReady(false);
+        if (!mIsSurfaceReady) {
+            nativeSetSurfaceReady(false);
+        }
         super.surfaceChanged(holder, format, width, height);
-        nativeSetSurfaceReady(mIsSurfaceReady);
+        syncReady();
         requestGameFrameRate(holder);
+    }
+
+    /* Ready only while the activity is resumed as well. Launched behind the
+     * lock screen, it resumes, pauses at once, and is then handed a surface
+     * the lock screen has already taken back: configuring that one fails
+     * with VK_ERROR_SURFACE_LOST_KHR, a fatal device loss. The activity
+     * calls this again from onResume and onPause. */
+    public void syncReady() {
+        nativeSetSurfaceReady(mIsSurfaceReady && SDLActivity.mIsResumedCalled);
     }
 
     /* Melee simulates and presents at 60 Hz, and the tablets and phones it

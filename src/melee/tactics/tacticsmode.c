@@ -1,5 +1,7 @@
 #include "tactics.h"
 #include "tacticsmode.h"
+#include "tacticsicons.h"
+#include <melee/ft/fighter.h>
 
 #include <math.h>
 #include <stdio.h>
@@ -43,7 +45,7 @@
 #define MENU_ROWS 4
 #define OPT_CAP 8
 /* How many choices a break offers: a short list reads at a glance. */
-#define OPT_SHOWN 5
+#define OPT_SHOWN 7
 
 static TacticsLoadout draft[2] = {
     { CKind_Fox, { TM_NONE, TM_NONE }, 0 },
@@ -59,6 +61,26 @@ static int auto_frames = PLAN_AUTO_FRAMES;
 /* A match against another machine (tacticsnet.c). net is set for the fight
  * once the lobby agreed on the seed and both fighters. */
 static bool online, online_ready, online_agreed, after_online;
+/* Online, the other player went away mid-match: the match is being ended. */
+static bool net_lost;
+
+/* Move icons are baked before a fighter's first pick on this device
+ * (tacticsicons.c): a short match per fighter, then the menus carry on with
+ * what was asked for. */
+typedef enum AfterBake {
+    AFTER_NOTHING,
+    AFTER_CPU_FIGHT,
+    AFTER_HOST,
+    AFTER_FIND,
+    AFTER_JOIN,
+} AfterBake;
+static int bake_queue[2];
+static int bake_n;
+static bool bake_match;
+static bool bake_failed[CKind_Playable_Count];
+static AfterBake after_bake;
+static char after_room[PC_LINK_ROOM_LEN];
+static int real_ckind[2];
 static u32 online_seed, brk_sum;
 /* A row tapped on the page's buttons (plan_ui.h), taken on the next frame of
  * the pick menu as if the cursor were moved there and A pressed. */
@@ -302,7 +324,7 @@ static int buildOptions(int which, Opt* out, int cap)
     int ckind = draft[which].ckind;
     int n = 0;
     int move, proj;
-    bool kill, above, far;
+    bool kill, above;
     float dx, dy, sdx;
 
     if (self == NULL || foe == NULL) {
@@ -313,7 +335,6 @@ static int buildOptions(int which, Opt* out, int cap)
     dy = foe->cur_pos.y - self->cur_pos.y;
     kill = foe->dmg.x1830_percent >= KILL_PERCENT;
     above = dy > 14.0f && foe->ground_or_air == GA_Air;
-    far = dx > 55.0f;
 
     if (tactics_Downed(self)) {
         /* Lying down: only ways up. Each beats one read of the get-up. */
@@ -352,15 +373,35 @@ static int buildOptions(int which, Opt* out, int cap)
         return n;
     }
 
-    /* Attack: a smash at kill percent, else the quickest poke that reaches,
-     * else a dash attack from range. */
-    move = kill ? fastest(self, ckind, smashes, 3, dx) : TM_NONE;
-    if (move != TM_NONE) {
+    /* Attack: the quickest poke that reaches, else a dash attack from range;
+     * and a smash whenever one reaches (first at kill percent). */
+    move = fastest(self, ckind, smashes, 3, dx);
+    if (kill && move != TM_NONE) {
         n = addOpt(ckind, out, n, cap, move, IN_SMASH);
-    } else if ((move = fastest(self, ckind, pokes, 5, dx)) != TM_NONE) {
-        n = addOpt(ckind, out, n, cap, move, IN_ATTACK);
+    }
+    if ((proj = fastest(self, ckind, pokes, 5, dx)) != TM_NONE) {
+        n = addOpt(ckind, out, n, cap, proj, IN_ATTACK);
     } else {
         n = addOpt(ckind, out, n, cap, TM_DASH_ATTACK, IN_DASH_IN);
+    }
+    if (!kill && move != TM_NONE) {
+        n = addOpt(ckind, out, n, cap, move, IN_SMASH);
+    }
+    /* A special that fits the spacing: up B at a foe overhead, the quickest
+     * close one that reaches (a shine, a side B), else the projectile. */
+    {
+        static const u8 close[] = { TM_DOWN_B, TM_SIDE_B, TM_NEUTRAL_B };
+
+        move = above && reaches(ckind, TM_UP_B, dx) ? TM_UP_B : fastest(self, ckind, close, 3, dx);
+        if (move == TM_NONE) {
+            move = tactics_Projectile(ckind);
+        }
+        if (move == TM_NONE && tactics_MoveAllowed(ckind, TM_SIDE_B)) {
+            move = TM_SIDE_B;
+        }
+        if (move != TM_NONE) {
+            n = addOpt(ckind, out, n, cap, move, move == tactics_Projectile(ckind) ? IN_ZONE : IN_ATTACK);
+        }
     }
     /* Grab, or an anti-air when the foe is overhead and cannot be grabbed. */
     if (above) {
@@ -370,13 +411,7 @@ static int buildOptions(int which, Opt* out, int cap)
     }
     n = addOpt(ckind, out, n, cap, TM_SHIELD, IN_SHIELD);
     n = addOpt(ckind, out, n, cap, aerialFor(self, sdx, dy), IN_JUMP_IN);
-    /* Back off, or from range a projectile for those who have one. */
-    proj = tactics_Projectile(ckind);
-    if (far && proj != TM_NONE) {
-        n = addOpt(ckind, out, n, cap, proj, IN_ZONE);
-    } else {
-        n = addOpt(ckind, out, n, cap, TM_BACKOFF, IN_BACK_OFF);
-    }
+    n = addOpt(ckind, out, n, cap, TM_BACKOFF, IN_BACK_OFF);
     return n;
 }
 
@@ -592,6 +627,9 @@ static void showPlan(void)
     char label[64];
     char labels[OPT_CAP][64];
     const char* label_ptrs[OPT_CAP];
+    /* Each up to two traced outlines (tacticsicons.c). */
+    static char icons[OPT_CAP][8192];
+    const char* icon_ptrs[OPT_CAP];
     int who = plan_port;
     int foe = who ^ 1;
     int i;
@@ -618,7 +656,7 @@ static void showPlan(void)
         }
         setPlanLine(&plan_lines[LINE_HINT], "");
         plan_external =
-            pc_plan_ui(true, plan_lines[LINE_TITLE].text, plan_lines[LINE_SUB].text, NULL, 0, -1);
+            pc_plan_ui(true, plan_lines[LINE_TITLE].text, plan_lines[LINE_SUB].text, NULL, NULL, 0, -1);
         if (plan_external) {
             showWaitingFor(who ^ 1); /* who is this side here */
         }
@@ -650,6 +688,8 @@ static void showPlan(void)
         if (i < opt_n[who]) {
             optionLabel(labels[i], sizeof(labels[i]), draft[who].ckind, &opts[who][i]);
             label_ptrs[i] = labels[i];
+            tactics_OptionIcon(draft[who].ckind, opts[who][i].a, icons[i], sizeof(icons[i]));
+            icon_ptrs[i] = icons[i];
             optionLabel(label, sizeof(label), draft[who].ckind, &opts[who][i]);
             snprintf(buf, sizeof(buf), "%s%s", i == opt_cursor[who] ? "> " : "  ", label);
             setPlanLine(line, buf);
@@ -670,7 +710,7 @@ static void showPlan(void)
     setPlanColor(&plan_lines[LINE_HINT], &col_dim);
     /* On a touch screen the page lays tappable buttons over this list. */
     plan_external = pc_plan_ui(true, plan_lines[LINE_TITLE].text, plan_lines[LINE_SUB].text,
-                               label_ptrs, opt_n[who], opt_cursor[who]);
+                               label_ptrs, icon_ptrs, opt_n[who], opt_cursor[who]);
     if (plan_external) {
         showWaitingFor(who);
     }
@@ -691,7 +731,7 @@ static void clearPlanLines(void)
 
 static void hidePlanText(void)
 {
-    pc_plan_ui(false, "", "", NULL, 0, -1);
+    pc_plan_ui(false, "", "", NULL, NULL, 0, -1);
     clearPlanLines();
 }
 
@@ -892,12 +932,21 @@ static void netPlanFrame(void)
     int local = tactics_NetLocalPort();
     int theirs;
 
-    if (tactics_NetClosed()) {
+    if (tactics_NetClosed() || tactics_NetDesynced()) {
         if (auto_resume) {
-            pc_log_line("tactics: scripted run lost the other player, exiting");
+            pc_log_line("tactics: scripted run lost the other player or fell out of sync, exiting");
             exit(3);
         }
-        showPlan();
+        /* Nobody is left to pick against: end the match, as quitting from
+         * the pause menu does, and the menus say why (exitBattle). */
+        if (!net_lost) {
+            net_lost = true;
+            pc_log_line("tactics: %s, ending the match",
+                        tactics_NetDesynced() ? "out of sync" : "the other player is gone");
+            planning = false;
+            hidePlanText();
+            fn_8016CF4C(local, OUTCOME_NO_CONTEST);
+        }
         return;
     }
     if (plan_port == local && !opt_locked[local]) {
@@ -910,10 +959,11 @@ static void netPlanFrame(void)
             lock = true;
         }
 
-        if (opt_n[local] > 0 && (keys & PAD_ANY_UP)) {
+        /* Left and right too: the phone apps lay the picks out in a row. */
+        if (opt_n[local] > 0 && (keys & (PAD_ANY_UP | PAD_ANY_LEFT))) {
             opt_cursor[local] = (opt_cursor[local] + opt_n[local] - 1) % opt_n[local];
         }
-        if (opt_n[local] > 0 && (keys & PAD_ANY_DOWN)) {
+        if (opt_n[local] > 0 && (keys & (PAD_ANY_DOWN | PAD_ANY_RIGHT))) {
             opt_cursor[local] = (opt_cursor[local] + 1) % opt_n[local];
         }
         /* A scripted run picks at random, from this machine's own rand():
@@ -959,6 +1009,8 @@ static int takeTap(int who)
 }
 
 static void matchFrame(void);
+static void hostLobby(void);
+static void afterBake(void);
 
 void tactics_MatchFrame(void)
 {
@@ -985,6 +1037,17 @@ static void matchFrame(void)
 {
     u64 keys;
     int who;
+
+    if (tactics_Baking()) {
+        pc_gobj_draw_filter = tactics_BakeDraws;
+        pc_fighter_input_mute = tactics_BakeMutes;
+        tactics_BakeFrame();
+        if (!tactics_Baking()) {
+            pc_gobj_draw_filter = NULL;
+            pc_fighter_input_mute = NULL;
+        }
+        return;
+    }
 
     /* A knockout ends the match. Drop the menu so
      * the victory sequence can play. */
@@ -1057,10 +1120,11 @@ static void matchFrame(void)
             keys |= PAD_CONFIRM;
         }
     }
-    if (opt_n[who] > 0 && (keys & PAD_ANY_UP)) {
+    /* Left and right too: the phone apps lay the picks out in a row. */
+    if (opt_n[who] > 0 && (keys & (PAD_ANY_UP | PAD_ANY_LEFT))) {
         opt_cursor[who] = (opt_cursor[who] + opt_n[who] - 1) % opt_n[who];
     }
-    if (opt_n[who] > 0 && (keys & PAD_ANY_DOWN)) {
+    if (opt_n[who] > 0 && (keys & (PAD_ANY_DOWN | PAD_ANY_RIGHT))) {
         opt_cursor[who] = (opt_cursor[who] + 1) % opt_n[who];
     }
     if (auto_resume && plan_frames >= auto_frames) {
@@ -1107,6 +1171,24 @@ static void enterBattle(GameModeState* state)
             draft[i].ckind = ckind;
         }
     }
+    /* MELEE_TACTICS_BAKE=ckind: a match that poses that fighter's moves for
+     * their icons instead of fighting (tacticsicons.c). */
+    if (getenv("MELEE_TACTICS_BAKE") != NULL && !online && bake_n == 0) {
+        int ckind = atoi(getenv("MELEE_TACTICS_BAKE"));
+
+        if (ckind >= 0 && ckind < CKind_Playable_Count && ckind != CKind_PopoNana) {
+            bake_queue[0] = ckind;
+            bake_n = 1;
+        }
+    }
+    bake_match = bake_n > 0;
+    if (bake_match) {
+        online = false;
+        real_ckind[0] = draft[0].ckind;
+        real_ckind[1] = draft[1].ckind;
+        draft[0].ckind = draft[1].ckind = bake_queue[0];
+        tactics_BakeBegin(bake_queue[0]);
+    }
     gm_SetupRulesDefaults(&s->rules);
     s->rules.stkind = St_Kind_Last;
     s->rules.match_kind = MatchKind_Stock;
@@ -1124,7 +1206,9 @@ static void enterBattle(GameModeState* state)
         s->players[i].slot_type = i < 2 ? Gm_PKind_Cpu : Gm_PKind_NA;
         if (i < 2) {
             s->players[i].ckind = draft[i].ckind;
-            s->players[i].stocks = 1;
+            /* A bake has no knockouts to end it: a fighter sent off the
+             * stage by its own move comes back, and the bake goes on. */
+            s->players[i].stocks = bake_match ? 99 : 1;
             s->players[i].cpu_kind = 4;
             s->players[i].cpu_level = 9;
             draft[i].count = 0;
@@ -1161,7 +1245,35 @@ static void exitBattle(GameModeState* state)
 {
     MatchEnd* end = &((MatchExitInfo*) gm_GetGameModeStateExitData(state))->match_end;
 
-    if (gm_WasMatchCanceled(end->outcome)) {
+    if (bake_match) {
+        int ckind = bake_queue[0];
+
+        pc_set_turbo(false); /* however the bake ended */
+
+        if (!tactics_IconsBaked(ckind)) {
+            bake_failed[ckind] = true;
+        }
+        bake_queue[0] = bake_queue[1];
+        bake_n--;
+        bake_match = false;
+        draft[0].ckind = real_ckind[0];
+        draft[1].ckind = real_ckind[1];
+        /* A bake is no fight: a scripted bake still ends the run. */
+        auto_started = getenv("MELEE_TACTICS_BAKE") != NULL;
+        tactics_SyncEnd();
+        closeFight();
+        tactics_ClearLoadouts();
+        gm_SetNextGameModeStateId(0);
+        return;
+    }
+
+    /* Only a match this side cut short says why: one that ended on its own
+     * keeps its result, though the other side may have left already. */
+    if (net_lost && tactics_NetDesynced()) {
+        snprintf(result, sizeof(result), "Out of sync with the other player. No contest.");
+    } else if (net_lost) {
+        snprintf(result, sizeof(result), "The other player left. No contest.");
+    } else if (gm_WasMatchCanceled(end->outcome)) {
         snprintf(result, sizeof(result), "Battle cancelled.");
     } else if (end->n_winners == 1 && end->winners[0] < 2) {
         snprintf(result, sizeof(result), "P%d %s wins!", end->winners[0] + 1,
@@ -1176,7 +1288,7 @@ static void exitBattle(GameModeState* state)
         tactics_NetLeave();
         after_online = true;
     }
-    online = online_agreed = online_ready = false;
+    online = online_agreed = online_ready = net_lost = false;
     closeFight();
     tactics_ClearLoadouts();
     gm_SetNextGameModeStateId(0);
@@ -1268,12 +1380,16 @@ void tactics_DraftEnter(void* unused)
     after_online = false;
     mnOnlineLobby_Create();
     pc_log_line("tactics: menus opened");
+    if (after_bake != AFTER_NOTHING || bake_n > 0) {
+        afterBake();
+    }
 }
 
 void tactics_DraftExit(void* unused)
 {
     (void) unused;
     pc_fighter_ui(0, -1, -1, NULL, 0);
+    pc_menu_status("", PC_STATUS_NONE);
     mnOnlineLobby_Destroy();
 }
 
@@ -1356,9 +1472,51 @@ static void showFighterUi(const OnlineLobbyView* view)
             rows[n++] = view->menu[i];
         }
         pc_fighter_ui(2, my_ckind, -1, rows, n);
+    } else if (screen == SCR_FIND && view->title != NULL) {
+        /* The open lobbies as buttons (the list may be empty: the host
+         * offers to create one then). */
+        for (i = 0; i < found_n && i < ONLINE_LOBBY_MENU_ROWS && i < view->menu_count; i++) {
+            rows[n++] = view->menu[i];
+        }
+        pc_fighter_ui(3, my_ckind, -1, rows, n);
     } else {
         pc_fighter_ui(0, -1, -1, NULL, 0);
     }
+}
+
+/* What the online menus are waiting on, for the host to show plainly. */
+static void showStatus(void)
+{
+    const char* text = "";
+    int tone = PC_STATUS_NONE;
+
+    if (screen == SCR_FIND) {
+        /* An empty list says so itself, with a button to create one. */
+        if (found_n < 0) {
+            text = "Looking for lobbies...";
+            tone = PC_STATUS_BUSY;
+        }
+    } else if (screen == SCR_LOBBY) {
+        PcLinkState s = pc_link_state();
+
+        if (s == PC_LINK_CLOSED || tactics_NetOtherVersion()) {
+            text = tactics_NetStatus()[0] != '\0' ? tactics_NetStatus() : "The connection was lost";
+            tone = PC_STATUS_ERROR;
+        } else if (s != PC_LINK_OPEN) {
+            text = tactics_NetLocalPort() == 0 ? "Waiting for an opponent to join..." : "Joining the lobby...";
+            tone = PC_STATUS_BUSY;
+        } else if (online_ready) {
+            text = "Waiting for your opponent to press Ready...";
+            tone = PC_STATUS_BUSY;
+        } else if (tactics_NetTheyReady()) {
+            text = "Your opponent is ready! Press Ready";
+            tone = PC_STATUS_GOOD;
+        } else {
+            text = "Opponent here! Press Ready";
+            tone = PC_STATUS_GOOD;
+        }
+    }
+    pc_menu_status(text, tone);
 }
 
 void tactics_MenuTap(int row)
@@ -1391,6 +1549,74 @@ static void startFight(void)
 {
     auto_started = true;
     gm_801A4B60();
+}
+
+/* Before a fighter's first pick, its move icons: queues a bake for each of
+ * c1 and c2 (-1: none) that lacks them and starts the first, then the menus
+ * do then (tactics_DraftEnter). False when nothing needed baking. */
+static bool bakeBefore(AfterBake then, int c1, int c2)
+{
+    int c[2] = { c1, c2 }, i;
+
+    /* Scripted runs stay as they were: no detours. Nor do hosts that draw no
+     * pick panel of their own (desktop builds), which have no icons to show;
+     * asking it to hide is how a host says whether it has one. */
+    if (scripted() != NULL || !pc_plan_ui(false, "", "", NULL, NULL, 0, -1)) {
+        return false;
+    }
+#ifdef __EMSCRIPTEN__
+    /* Not yet in the browser: its bake is untried there. */
+    return false;
+#endif
+    bake_n = 0;
+    for (i = 0; i < 2; i++) {
+        if (c[i] >= 0 && c[i] < CKind_Playable_Count && !bake_failed[c[i]] &&
+            !tactics_IconsBaked(c[i]) && (bake_n == 0 || bake_queue[0] != c[i]))
+        {
+            bake_queue[bake_n++] = c[i];
+        }
+    }
+    if (bake_n == 0) {
+        return false;
+    }
+    after_bake = then;
+    gm_801A4B60();
+    return true;
+}
+
+/* Back from a bake: the next one, or what it was in the way of. */
+static void afterBake(void)
+{
+    AfterBake then = after_bake;
+
+    if (bake_n > 0) {
+        gm_801A4B60();
+        return;
+    }
+    after_bake = AFTER_NOTHING;
+    switch (then) {
+    case AFTER_CPU_FIGHT:
+        goScreen(SCR_CPU);
+        startFight();
+        break;
+    case AFTER_HOST:
+        goScreen(SCR_ONLINE);
+        hostLobby();
+        break;
+    case AFTER_FIND:
+        found_n = -1;
+        pc_link_refresh();
+        goScreen(SCR_FIND);
+        break;
+    case AFTER_JOIN:
+        online_ready = false;
+        menu_note[0] = '\0';
+        tactics_NetJoin(after_room);
+        goScreen(SCR_LOBBY);
+        break;
+    default:
+        break;
+    }
 }
 
 /* The internal resolution steps the main menu offers; 0 is "match the
@@ -1483,7 +1709,11 @@ static void cpuMenu(u64 keys, OnlineLobbyView* view)
     if (((keys & PAD_CONFIRM) && cursor == 3) || (keys & PAD_BUTTON_START) ||
         (scripted() != NULL && screen_frames == 90))
     {
-        startFight();
+        if (!bakeBefore(AFTER_CPU_FIGHT, random_pick[0] ? -1 : draft[0].ckind,
+                        !p2_cpu && !random_pick[1] ? draft[1].ckind : -1))
+        {
+            startFight();
+        }
         return;
     }
     view->title = "VS CPU";
@@ -1518,6 +1748,10 @@ static bool takeInvite(void)
         return false;
     }
     pc_log_line("tactics: invited to lobby %s", room);
+    if (bakeBefore(AFTER_JOIN, my_ckind, -1)) {
+        snprintf(after_room, sizeof after_room, "%s", room);
+        return true;
+    }
     online_ready = false;
     snprintf(menu_note, sizeof menu_note, "%s", "");
     tactics_NetJoin(room);
@@ -1547,10 +1781,15 @@ static void onlineMenu(u64 keys, OnlineLobbyView* view)
         return;
     }
     if (pick && cursor == 2) {
-        hostLobby();
+        if (!bakeBefore(AFTER_HOST, my_ckind, -1)) {
+            hostLobby();
+        }
         return;
     }
     if (pick && cursor == 3) {
+        if (bakeBefore(AFTER_FIND, my_ckind, -1)) {
+            return;
+        }
         found_n = -1;
         pc_link_refresh();
         goScreen(SCR_FIND);
@@ -1560,7 +1799,7 @@ static void onlineMenu(u64 keys, OnlineLobbyView* view)
     snprintf(view->subtitle, sizeof view->subtitle, "Play against another player");
     snprintf(view->menu[0], sizeof view->menu[0], "Your fighter: %s", tactics_FighterName(my_ckind));
     snprintf(view->menu[1], sizeof view->menu[1], "Lobby: %s",
-             lobby_closed ? "Closed (invite only)" : "Open (listed)");
+             lobby_closed ? "Invite only" : "Open");
     snprintf(view->menu[2], sizeof view->menu[2], "CREATE LOBBY");
     snprintf(view->menu[3], sizeof view->menu[3], "FIND A LOBBY");
     view->menu_count = ONLINE_ROWS;
@@ -1597,7 +1836,19 @@ static void findMenu(u64 keys, OnlineLobbyView* view)
     view->title = "FIND A LOBBY";
     snprintf(view->subtitle, sizeof view->subtitle, "Your fighter: %s", tactics_FighterName(my_ckind));
     for (i = 0; i < found_n && i < LOBBY_LIST_MAX; i++) {
-        snprintf(view->menu[i], sizeof view->menu[i], "%s", found[i].name);
+        /* Lobbies are named after the host's fighter: two of the same are
+         * told apart by their room code, the one in their invite links. */
+        bool twin = false;
+        int j;
+
+        for (j = 0; j < found_n && j < LOBBY_LIST_MAX; j++) {
+            twin |= j != i && strcmp(found[i].name, found[j].name) == 0;
+        }
+        if (twin) {
+            snprintf(view->menu[i], sizeof view->menu[i], "%s (%s)", found[i].name, found[i].room);
+        } else {
+            snprintf(view->menu[i], sizeof view->menu[i], "%s", found[i].name);
+        }
     }
     view->menu_count = found_n > 0 ? found_n : 0;
     snprintf(view->message, sizeof view->message, "%s",
@@ -1614,10 +1865,16 @@ static void lobbyMenu(u64 keys, OnlineLobbyView* view)
     int delta = (keys & PAD_ANY_RIGHT) ? 1 : (keys & PAD_ANY_LEFT) ? -1 : 0;
     const char* ready_at = getenv("MELEE_TACTICS_READY_FRAME");
     /* Hosting and still alone: the link that brings a friend in. */
-    const char* invite = tactics_NetLocalPort() == 0 && !tactics_NetConnected() && !online_ready
+    const char* invite = tactics_NetLocalPort() == 0 && !tactics_NetConnected() && !online_ready &&
+                                 !tactics_NetClosed()
                              ? pc_link_invite_url()
                              : "";
-    int rows = invite[0] != '\0' ? 3 : 2;
+    /* READY only once someone is here to play: before that it could do
+     * nothing. Alone as the host, the invite link takes its place. */
+    const bool here = tactics_NetConnected();
+    const int ready_row = here && !tactics_NetOtherVersion() ? 1 : -1;
+    const int share_row = invite[0] != '\0' ? 1 : -1;
+    int rows = 1 + (ready_row > 0 || share_row > 0 ? 1 : 0);
 
     if (keys & PAD_CANCEL) {
         pc_log_line("tactics: left the lobby");
@@ -1629,22 +1886,26 @@ static void lobbyMenu(u64 keys, OnlineLobbyView* view)
     if (!online_ready) {
         bool ready;
 
+        /* The rows change as the other player comes and goes. */
+        if (cursor >= rows) {
+            cursor = rows - 1;
+        }
         moveCursor(keys, rows);
         if (delta != 0 && cursor == 0) {
             cycleMine(delta);
         }
-        if ((keys & PAD_CONFIRM) && cursor == 2 && rows == 3) {
+        if ((keys & PAD_CONFIRM) && cursor == share_row) {
             snprintf(menu_note, sizeof menu_note, "%s",
                      pc_link_share_invite() ? "Invite link shared (or copied). Send it to a friend!"
                                             : "Send a friend the link above.");
         }
-        ready = ((keys & PAD_CONFIRM) && cursor == 1) || (keys & PAD_BUTTON_START);
+        ready = ((keys & PAD_CONFIRM) && cursor == ready_row) || (keys & PAD_BUTTON_START);
         /* A scripted run readies at MELEE_TACTICS_READY_FRAME, or as soon as
          * the other player is here. */
         if (scriptedOnline() != NULL) {
             ready = ready_at != NULL ? screen_frames >= atoi(ready_at) : true;
         }
-        if (ready && tactics_NetConnected()) {
+        if (ready && ready_row > 0) {
             online_ready = true;
         }
     }
@@ -1665,11 +1926,12 @@ static void lobbyMenu(u64 keys, OnlineLobbyView* view)
                                               : "LOBBY";
     snprintf(view->subtitle, sizeof view->subtitle, "You are P%d", tactics_NetLocalPort() + 1);
     snprintf(view->menu[0], sizeof view->menu[0], "Your fighter: %s", tactics_FighterName(my_ckind));
-    snprintf(view->menu[1], sizeof view->menu[1], "%s",
-             online_ready             ? "READY - waiting for the other player"
-             : tactics_NetConnected() ? "READY"
-                                      : "READY (once someone joins)");
-    snprintf(view->menu[2], sizeof view->menu[2], "SHARE INVITE LINK");
+    if (ready_row > 0) {
+        snprintf(view->menu[ready_row], sizeof view->menu[ready_row], "READY");
+    }
+    if (share_row > 0) {
+        snprintf(view->menu[share_row], sizeof view->menu[share_row], "SHARE INVITE LINK");
+    }
     view->menu_count = rows;
     if (online_ready) {
         view->cursor = -1;
@@ -1679,11 +1941,13 @@ static void lobbyMenu(u64 keys, OnlineLobbyView* view)
         const char* shown = strstr(invite, "://") != NULL ? strstr(invite, "://") + 3 : invite;
 
         snprintf(view->message, sizeof view->message, "%s",
-                 cursor == 2 && menu_note[0] != '\0' ? menu_note : shown);
+                 cursor == share_row && menu_note[0] != '\0' ? menu_note : shown);
     } else {
         snprintf(view->message, sizeof view->message, "%s", tactics_NetStatus());
     }
-    view->hint = cursor == 2 && rows == 3 ? "A share   B leave" : "Left/Right fighter   A ready   B leave";
+    view->hint = cursor == share_row ? "A share   B leave"
+                 : ready_row > 0     ? "Left/Right fighter   A ready   B leave"
+                                     : "Left/Right fighter   B leave";
 }
 
 void tactics_DraftFrame(void)
@@ -1695,6 +1959,13 @@ void tactics_DraftFrame(void)
     screen_frames++;
     view.screen = LOBBY_SCREEN_MENU;
     takeFighterTap();
+    /* "Create a lobby" from the lobby list's empty state. */
+    if (menu_tap == PC_MENU_TAP_CREATE) {
+        menu_tap = -1;
+        if (screen == SCR_FIND) {
+            hostLobby();
+        }
+    }
     if (menu_tap >= 0) {
         cursor = menu_tap;
         keys |= PAD_CONFIRM;
@@ -1722,6 +1993,7 @@ void tactics_DraftFrame(void)
         break;
     }
     showFighterUi(&view);
+    showStatus();
     if (view.title == NULL) {
         return; /* the screen changed or the scene is leaving */
     }

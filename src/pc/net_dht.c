@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "net_dht.h"
 #include "net_dht_item.h"
+#include "pc/pc.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -253,7 +254,7 @@ static void node_cache(bool save) {
         if (!f) {
             const char* base = SDL_GetBasePath();
             if (base) {
-                snprintf(path, sizeof(path), "%sresources/dht-nodes-v1", base);
+                snprintf(path, sizeof(path), "%s" PC_RESOURCES_DIR "/dht-nodes-v1", base);
                 f = fopen(path, "rb");
                 if (!f) {
                     snprintf(path, sizeof(path), "%sdht-nodes-v1", base);

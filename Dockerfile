@@ -55,5 +55,6 @@ COPY platforms/browser/index.html platforms/browser/shell.mjs platforms/browser/
 COPY platforms/browser/icons /app/web/icons
 ENV WEB_DIR=/app/web PORT=8080
 EXPOSE 8080
-USER nonroot
+# Root, as the image's default: fly.io mounts the downloads volume (/data,
+# server/dist.go) owned by root, and distroless has no way to hand it over.
 ENTRYPOINT ["/app/server"]

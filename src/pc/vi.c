@@ -71,6 +71,9 @@ static void pc_pace_wait(u64 ns) {
 #define pc_pace_wait SDL_DelayPrecise
 #endif
 
+/* Frames run as fast as they render, unshown (pc_set_turbo). */
+static bool s_turbo;
+
 void pc_frame_boundary(void) {
     static int timing_debug = -1;
     static int fps_log = -1;
@@ -245,6 +248,12 @@ void pc_frame_boundary(void) {
     static u64 next_sim_ns;
     const u64 sim_period = pc_sim_period_ns();
     u64 now = SDL_GetTicksNS();
+    /* Flat out (the move icon bake, which shows nothing): no pacing, and the
+     * schedule starts afresh after. */
+    if (s_turbo) {
+        next_sim_ns = 0;
+        goto paced;
+    }
     /* How far behind its schedule this boundary is, and how much of that to
      * run off by skipping the sleep below. Offline a large hitch is dropped:
      * there is nothing to stay in step with. In netplay dropping it left the
@@ -274,6 +283,7 @@ void pc_frame_boundary(void) {
         }
     }
     next_sim_ns += sim_period;
+paced:
 #ifdef __EMSCRIPTEN__
     if (!s_pace_waited)
         browser_yield(); /* every frame returns to the event loop at least once */
@@ -382,6 +392,14 @@ void VIWaitForRetrace(void) {
 
 u32 VIGetRetraceCount(void) {
     return s_retrace_count;
+}
+
+void pc_set_turbo(bool on) {
+    if (s_turbo != on) {
+        s_turbo = on;
+        aurora_set_offscreen(on);
+        pc_audio_hush(on); /* sounds at many times their speed */
+    }
 }
 
 u64 pc_sim_period_ns(void) {

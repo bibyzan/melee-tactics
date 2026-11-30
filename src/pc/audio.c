@@ -95,13 +95,20 @@ static Voice s_voices[AX_VOICES];
 static void (*s_frame_callback)(void);
 static SDL_AudioStream* s_stream;
 static float s_master_volume = 1.0f;
+static bool s_hushed; /* silent for now (pc_audio_hush), whatever the volume */
 static float s_music_volume = 1.0f;
 static float s_sfx_volume = 1.0f;
 
 void pc_audio_set_volume(float volume) {
     s_master_volume = volume;
-    if (s_stream)
+    if (s_stream && !s_hushed)
         SDL_SetAudioStreamGain(s_stream, volume);
+}
+
+void pc_audio_hush(bool hush) {
+    s_hushed = hush;
+    if (s_stream)
+        SDL_SetAudioStreamGain(s_stream, hush ? 0.0f : s_master_volume);
 }
 
 void pc_audio_set_music_volume(float volume) {
@@ -821,7 +828,7 @@ void AXInit(void) {
             SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, audio_pull, NULL);
 #endif
         if (s_stream)
-            SDL_SetAudioStreamGain(s_stream, s_master_volume);
+            SDL_SetAudioStreamGain(s_stream, s_hushed ? 0.0f : s_master_volume);
         if (s_stream == NULL) {
             fprintf(stderr, "audio: SDL_OpenAudioDeviceStream failed: %s\n", SDL_GetError());
             return;

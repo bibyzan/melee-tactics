@@ -7,3 +7,11 @@ build-*/
 *.iso
 *.gcm
 *.rvz
+# The phone apps' own build outputs and staged copies (the image builds only
+# the browser game and the server).
+platforms/android/.gradle/
+platforms/android/app/build/
+platforms/android/app/src/main/jniLibs/
+platforms/android/app/src/main/assets/
+platforms/android/local.properties
+platforms/ios/**/xcuserdata/

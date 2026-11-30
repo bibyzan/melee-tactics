@@ -200,6 +200,13 @@ Two traps, both of which read as "the port is broken on Android":
 (`tools/gcc_ios_launcher.py`) and the `aarch64-apple-ios` Rust target for nod.
 The IPA is unsigned and meant for sideloading.
 
+The Melee Tactics app (`platforms/ios`, Swift) builds on a Mac with Xcode:
+`platforms/ios/build_core.sh` builds the game as `MeleeCore.framework`
+(`-DMELEE_SHELL=ON`) for the device or the simulator, and the Xcode project
+runs it as its first build phase. On a Mac, `gcc_ios_launcher.py` compiles the
+game C with Homebrew's GCC and assembles it with Apple's clang for the target
+platform. See [platforms/ios/README.md](../platforms/ios/README.md).
+
 ### macOS
 
 Apple Silicon (tested) and Intel (CI-built, untested). Apple's clang builds the

@@ -32,7 +32,72 @@ for arg in cmd_args:
 if not is_decomp:
     os.execv(compiler, [compiler] + cmd_args)
 
-gcc_bin = os.environ.get('GCC_AARCH64_BIN') or '/home/sian/toolchains/gcc-aarch64/usr/bin/aarch64-linux-gnu-gcc'
+
+def darwin_host():
+    """Building on a Mac: Homebrew's GCC already targets arm64 Darwin, so its
+    assembly is Mach-O flavoured and needs no relocation rewriting. Only the
+    .build_version it stamps (macOS) is wrong: it is dropped and Apple's clang
+    assembles the file for whichever iOS platform the build targets (device or
+    simulator), taken from the flags CMake passed the real compiler."""
+    gcc = os.environ.get('GCC_BIN')
+    if not gcc:
+        for ver in range(20, 12, -1):
+            gcc = shutil.which(f'gcc-{ver}')
+            if gcc:
+                break
+    if not gcc or not os.path.exists(gcc):
+        sys.exit('gcc_ios_launcher: no GCC found. `brew install gcc` or set GCC_BIN.')
+
+    out = None
+    gcc_args = []
+    target_args = []  # what tells clang which platform to assemble for
+    skip = 0
+    for i, arg in enumerate(cmd_args):
+        if skip:
+            skip -= 1
+            continue
+        if arg == '-o':
+            out = cmd_args[i + 1]
+            skip = 1
+        elif arg in ('-arch', '-target', '-isysroot'):
+            target_args += [arg, cmd_args[i + 1]]
+            if arg == '-isysroot':
+                gcc_args += [arg, cmd_args[i + 1]]
+            skip = 1
+        elif arg.startswith('--target=') or re.match(r'-m(ios|iphoneos|iphonesimulator|ios-simulator)-version-min=', arg):
+            target_args.append(arg)
+        elif arg.startswith('--sysroot='):
+            target_args.append(arg)
+            gcc_args += ['-isysroot', arg.split('=', 1)[1]]
+        elif arg in ('-fcolor-diagnostics', '-Wno-unknown-warning-option', '-Werror=format-security',
+                     '-Wno-unknown-attributes', '-c') or arg.startswith('-stdlib='):
+            continue
+        else:
+            gcc_args.append(arg)
+    if not out:
+        os.execv(compiler, [compiler] + cmd_args)
+
+    asm = out + '.s'
+    try:
+        res = subprocess.run([gcc, '-S', '-march=armv8-a', '-fexec-charset=CP932', '-Wno-scalar-storage-order']
+                             + gcc_args + ['-o', asm])
+        if res.returncode:
+            return res.returncode
+        with open(asm, 'r', encoding='utf-8', errors='replace') as f:
+            text = f.read()
+        text = re.sub(r'^\s*\.build_version[^\n]*\n', '', text, flags=re.M)
+        with open(asm, 'w', encoding='utf-8') as f:
+            f.write(text)
+        return subprocess.run([compiler, '-c'] + target_args + [asm, '-o', out]).returncode
+    finally:
+        if os.path.exists(asm):
+            os.remove(asm)
+
+
+if sys.platform == 'darwin':
+    sys.exit(darwin_host())
+
+gcc_bin =os.environ.get('GCC_AARCH64_BIN') or '/home/sian/toolchains/gcc-aarch64/usr/bin/aarch64-linux-gnu-gcc'
 if not os.path.exists(gcc_bin):
     for candidate in ('aarch64-linux-gnu-gcc-14', 'aarch64-linux-gnu-gcc-13', 'aarch64-linux-gnu-gcc'):
         gcc_which = shutil.which(candidate)

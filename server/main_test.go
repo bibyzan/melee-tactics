@@ -194,3 +194,41 @@ func TestIsolationHeaders(t *testing.T) {
 		t.Fatalf("missing isolation headers: %v", res.Header)
 	}
 }
+
+func TestAppSiteAssociation(t *testing.T) {
+	appleAppIDs = []string{"ABCDE12345.com.benrasmussen.meleetactics"}
+	defer func() { appleAppIDs = nil }()
+	srv := httptest.NewServer(httpMux(&hub{rooms: map[string]*room{}}))
+	defer srv.Close()
+	res, err := srv.Client().Get(srv.URL + "/.well-known/apple-app-site-association")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var aasa struct {
+		Applinks struct {
+			Details []struct {
+				AppIDs     []string         `json:"appIDs"`
+				Components []map[string]any `json:"components"`
+			} `json:"details"`
+		} `json:"applinks"`
+	}
+	if err := json.NewDecoder(res.Body).Decode(&aasa); err != nil {
+		t.Fatal(err)
+	}
+	d := aasa.Applinks.Details
+	if len(d) != 1 || len(d[0].AppIDs) != 1 || d[0].AppIDs[0] != "ABCDE12345.com.benrasmussen.meleetactics" || len(d[0].Components) != 1 {
+		t.Fatalf("unexpected association: %+v", aasa)
+	}
+
+	// Without app IDs there is nothing to associate.
+	appleAppIDs = nil
+	srv2 := httptest.NewServer(httpMux(&hub{rooms: map[string]*room{}}))
+	defer srv2.Close()
+	res, err = srv2.Client().Get(srv2.URL + "/.well-known/apple-app-site-association")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Header.Get("Content-Type") == "application/json" {
+		t.Fatal("served an association without APPLE_APP_IDS")
+	}
+}

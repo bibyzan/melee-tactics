@@ -2,6 +2,9 @@
 #include "compat.h"
 #include "widescreen.h"
 #include "pc.h"
+#ifdef MELEE_SHELL
+#include "melee_host_internal.h"
+#endif
 #include <math.h>
 #include <dolphin/gx/GXAurora.h>
 #include <sysdolphin/baselib/cobj.h>
@@ -29,28 +32,51 @@
 
 static int s_mode;
 static bool s_supported;
+/* The host widens menus too (the iOS app's tactics menus fill its screen). */
+static bool s_menus;
+static float s_top;
+static float s_hud_top = -1.0f;
 
+/* The HUD's strip in Melee's picture: the stock icons start about 73% of the
+ * way down and the percentages end about 95% (ScInfDmg, as drawn). */
+#define HUD_STRIP_TOP 0.72f
+
+/* Modes: 0 original, 1 16:9, 2 the window's aspect where wider, 3 the
+ * window's aspect either way. Mode 3 is the iOS app's in portrait: a window
+ * taller than Melee's frame keeps the original picture at its top and shows
+ * more of the scene below it (pc_widescreen_vscale). */
 static float pc_widescreen_target(void) {
     u32 width, height;
-    if (!s_mode || !s_supported)
+    if (!s_mode || !(s_supported || s_menus))
         return ORIGINAL_ASPECT;
     if (s_mode == 1)
         return 16.0f / 9.0f;
     AuroraGetWindowSize(&width, &height);
     if (!width || !height)
         return ORIGINAL_ASPECT;
+    if (s_mode == 3)
+        return (float)width / height;
     return fmaxf(ORIGINAL_ASPECT, (float)width / height);
 }
 
 void pc_widescreen_set_mode(int mode) {
-    s_mode = mode >= 0 && mode <= 2 ? mode : 0;
+    s_mode = mode >= 0 && mode <= 3 ? mode : 0;
     AuroraSetViewportPolicy(AURORA_VIEWPORT_STRETCH);
+    pc_widescreen_update();
+}
+
+void pc_widescreen_set_menus(bool widen) {
+    s_menus = widen;
     pc_widescreen_update();
 }
 
 void pc_widescreen_set_scene(bool supported) {
     s_supported = supported;
     pc_widescreen_update();
+#ifdef MELEE_SHELL
+    /* The same test says a fight is on; the phone apps hide their controls. */
+    melee_host_match_changed(supported);
+#endif
 }
 
 void pc_widescreen_update(void) {
@@ -74,6 +100,50 @@ float pc_widescreen_cobj_scale(struct HSD_CObj* cobj) {
         return 1;
     }
     return pc_widescreen_scale();
+}
+
+/* The framebuffer is only taller than Melee's frame in mode 3, so this is 1
+ * in every other mode. */
+float pc_widescreen_vscale(void) {
+    u32 width, height;
+    if (HSD_GetCurrentRenderPass() != HSD_RP_SCREEN)
+        return 1;
+    AuroraGetRenderSize(&width, &height);
+    if (!width || !height)
+        return 1;
+    return fmaxf(1.0f, ORIGINAL_ASPECT / ((float)width / height));
+}
+
+void pc_widescreen_set_top(float fraction) {
+    s_top = fraction > 0.0f && fraction < 1.0f ? fraction : 0.0f;
+}
+
+float pc_widescreen_top(void) {
+    return s_top;
+}
+
+void pc_widescreen_set_hud_top(float fraction) {
+    s_hud_top = fraction >= 0.0f && fraction < 1.0f ? fraction : -1.0f;
+}
+
+bool pc_widescreen_hud_apart(void) {
+    return s_hud_top >= 0.0f && pc_widescreen_vscale() > 1.0f;
+}
+
+float pc_widescreen_cobj_top(struct HSD_CObj* cobj) {
+    if (cobj != NULL && (HSD_CObjGetFlags(cobj) & PC_COBJ_HUD) && s_hud_top >= 0.0f) {
+        /* The picture starts above the frame (a negative top) so that only
+         * its strip lands in view, at the host's position. */
+        return s_hud_top - HUD_STRIP_TOP / pc_widescreen_cobj_vscale(cobj);
+    }
+    return s_top;
+}
+
+float pc_widescreen_cobj_vscale(struct HSD_CObj* cobj) {
+    if (cobj != NULL && (HSD_CObjGetFlags(cobj) & PC_COBJ_FILL_FRAME)) {
+        return 1;
+    }
+    return pc_widescreen_vscale();
 }
 
 float pc_widescreen_hud_offset(void) {
@@ -111,15 +181,16 @@ float pc_widescreen_hud_player_x(int player_idx, int total_players, float origin
 
 void pc_widescreen_copy_efb(
     struct HSD_ImageDesc* idesc, int origx, int origy, float center_x, int clear) {
-    float scale, left, right;
-    u16 width;
+    float scale, vscale, left, right, top, bottom;
+    u16 width, height;
 
     if (idesc == NULL) {
         return;
     }
 
     scale = pc_widescreen_scale();
-    if (scale <= 1.0f) {
+    vscale = pc_widescreen_vscale();
+    if (scale <= 1.0f && vscale <= 1.0f) {
         HSD_ImageDescCopyFromEFB(idesc, origx, origy, clear, true);
         return;
     }
@@ -127,14 +198,25 @@ void pc_widescreen_copy_efb(
     left = origx;
     right = origx + idesc->width;
     pc_widescreen_widen(1.0f / scale, center_x, &left, &right);
+    /* Taller (mode 3): the picture sits 1/vscale of the frame tall, s_top of
+     * the way down; the logical frame is 480 rows whichever shape it is. */
+    top = origy;
+    bottom = origy + idesc->height;
+    if (vscale > 1.0f) {
+        top = 480.0f * s_top + top / vscale;
+        bottom = 480.0f * s_top + bottom / vscale;
+    }
 
-    /* Borrowing idesc->width for the call keeps src == dst, which is what
-     * makes Aurora resolve the mapped rect 1:1 instead of resampling it: the
-     * copy comes back at the region's true physical size with the 4:3 aspect
-     * the model's UVs expect. The declared width is restored immediately;
-     * nothing else reads it between these two lines. */
+    /* Borrowing idesc->width/height for the call keeps src == dst, which is
+     * what makes Aurora resolve the mapped rect 1:1 instead of resampling it:
+     * the copy comes back at the region's true physical size with the 4:3
+     * aspect the model's UVs expect. The declared size is restored
+     * immediately; nothing else reads it between these lines. */
     width = idesc->width;
+    height = idesc->height;
     idesc->width = (u16)lroundf(right - left);
-    HSD_ImageDescCopyFromEFB(idesc, (u16)lroundf(left), (u16)origy, clear, true);
+    idesc->height = (u16)lroundf(bottom - top);
+    HSD_ImageDescCopyFromEFB(idesc, (u16)lroundf(left), (u16)lroundf(top), clear, true);
     idesc->width = width;
+    idesc->height = height;
 }

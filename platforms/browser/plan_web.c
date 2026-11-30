@@ -14,23 +14,36 @@ void tactics_PlanTap(int index);
 EM_JS(int, plan_web_active, (void), {
   return Module.onPlan ? 1 : 0;
 });
-EM_JS(void, plan_web_show, (int visible, const char* text, int cursor), {
-  if (Module.onPlan) Module.onPlan(visible ? UTF8ToString(text).split('\x1f') : null, cursor);
+EM_JS(void, plan_web_show, (int visible, const char* text, const char* icons, int cursor), {
+  if (Module.onPlan) {
+    Module.onPlan(visible ? UTF8ToString(text).split('\x1f') : null, cursor,
+                  visible ? UTF8ToString(icons).split('\x1f') : null);
+  }
 });
 // clang-format on
 
 bool pc_plan_ui(bool visible, const char* title, const char* sub, const char* const* labels,
-                int count, int cursor) {
+                const char* const* icons, int count, int cursor) {
     static char last[1024];
     static int last_cursor = -2;
+    static char icon_text[48 * 1024];
     char text[1024];
-    size_t len;
+    size_t len, ilen = 0;
     int i;
 
-    /* title, sub, then the labels, separated by \x1f */
+    /* title, sub, then the labels, separated by \x1f (a row with icons
+     * marked, so a bake's new icons count as a change) */
     len = (size_t)snprintf(text, sizeof text, "%s\x1f%s", visible ? title : "", visible ? sub : "");
     for (i = 0; visible && i < count && len < sizeof text; i++) {
-        len += (size_t)snprintf(text + len, sizeof text - len, "\x1f%s", labels[i]);
+        bool has = icons != NULL && icons[i] != NULL && icons[i][0];
+
+        len += (size_t)snprintf(text + len, sizeof text - len, "\x1f%s%s", labels[i], has ? "\x1d" : "");
+    }
+    /* Each row's icons, in row order, separated the same way. */
+    icon_text[0] = '\0';
+    for (i = 0; visible && i < count && ilen < sizeof icon_text; i++) {
+        ilen += (size_t)snprintf(icon_text + ilen, sizeof icon_text - ilen, "%s%s", i > 0 ? "\x1f" : "",
+                                 icons != NULL && icons[i] != NULL ? icons[i] : "");
     }
     if (!plan_web_active()) {
         return false;
@@ -40,13 +53,35 @@ bool pc_plan_ui(bool visible, const char* title, const char* sub, const char* co
     }
     snprintf(last, sizeof last, "%s", text);
     last_cursor = cursor;
-    plan_web_show(visible, text, cursor);
+    plan_web_show(visible, text, icon_text, cursor);
     return true;
 }
 
 /* A tapped row: the game picks it, as if chosen and confirmed. */
 EMSCRIPTEN_KEEPALIVE void browser_plan_pick(int index) {
     tactics_PlanTap(index);
+}
+
+/* What the menus are waiting on (plan_ui.h): the page shows it plainly. */
+// clang-format off
+EM_JS(void, status_web_show, (const char* text, int tone), {
+  if (Module.onStatus) Module.onStatus(UTF8ToString(text), tone);
+});
+// clang-format on
+
+void pc_menu_status(const char* text, int tone) {
+    static char last[128];
+    static int last_tone = -1;
+
+    if (text == NULL) {
+        text = "";
+    }
+    if (tone == last_tone && strcmp(text, last) == 0) {
+        return;
+    }
+    snprintf(last, sizeof last, "%s", text);
+    last_tone = tone;
+    status_web_show(text, tone);
 }
 
 /* The fighter menus as a tap grid (touch.mjs createFighterPicker), with the

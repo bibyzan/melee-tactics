@@ -250,7 +250,7 @@ void render(wgpu::CommandEncoder& cmd, FramePacket& frame, RenderPass& passInfo,
   pass.End();
 
   if (passInfo.captureDepthSnapshot) {
-    depth_peek::encode_frame_snapshot(cmd, passInfo.copySourceDepthView,
+    depth_peek::encode_frame_snapshot(cmd, passInfo.copySourceDepthView, passInfo.copySourceTexture,
                                       passInfo.colorAttachments[SceneColorAttachmentIndex].size, passInfo.msaaSamples);
   }
 

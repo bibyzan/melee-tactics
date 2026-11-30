@@ -38,7 +38,10 @@ CLANG_ONLY_FLAGS = (
     '-Wno-unknown-attributes',
 )
 
-if sys.platform == 'darwin':
+# Android builds run on a Mac too: the target decides, not the host.
+targets_android = any('android' in arg for arg in cmd_args if arg.startswith('--target=')) \
+    or 'ndk' in compiler
+if sys.platform == 'darwin' and not targets_android:
     gcc_bin = os.environ.get('GCC_BIN')
     if not gcc_bin:
         for ver in range(20, 12, -1):
@@ -70,7 +73,10 @@ android_target = next((arg.split('=', 1)[1] for arg in cmd_args
                        if arg.startswith('--target=')), os.path.basename(compiler))
 if android_target.startswith('aarch64'):
     android_triple = 'aarch64-linux-android'
-    gcc_bin = os.environ.get('GCC_AARCH64_BIN') or shutil.which('aarch64-linux-gnu-gcc')
+    # Debian's name for the cross compiler, or the macOS Homebrew one
+    # (messense/macos-cross-toolchains).
+    gcc_bin = (os.environ.get('GCC_AARCH64_BIN') or shutil.which('aarch64-linux-gnu-gcc')
+               or shutil.which('aarch64-unknown-linux-gnu-gcc'))
     architecture_flags = ['-march=armv8-a+crc+crypto', '-mtune=cortex-a73']
 elif android_target.startswith('x86_64'):
     android_triple = 'x86_64-linux-android'
@@ -81,6 +87,10 @@ else:
 if not gcc_bin or not os.path.exists(gcc_bin):
     sys.exit(f'gcc_launcher: no GCC for {android_triple}; install the matching '
              'cross compiler or set GCC_AARCH64_BIN/GCC_X86_64_BIN')
+# The real file, not a symlink to it (Homebrew's): the NDK's flags include
+# -no-canonical-prefixes, with which GCC looks for cc1 beside the path it was
+# called by.
+gcc_bin = os.path.realpath(gcc_bin)
 gcc_dir = os.path.dirname(gcc_bin)
 if gcc_dir:
     os.environ['PATH'] = gcc_dir + ':' + os.environ.get('PATH', '')
@@ -88,7 +98,12 @@ if gcc_dir:
 ndk_root = os.environ.get('ANDROID_NDK_HOME')
 if not ndk_root:
     sys.exit('gcc_launcher: ANDROID_NDK_HOME is not set')
-sysroot = os.path.join(ndk_root, 'toolchains/llvm/prebuilt/linux-x86_64/sysroot')
+# The NDK's prebuilt directory is named for the host: linux-x86_64, or
+# darwin-x86_64 on a Mac (a universal build, Apple Silicon included).
+prebuilt = os.path.join(ndk_root, 'toolchains/llvm/prebuilt')
+host = next((d for d in ('linux-x86_64', 'darwin-x86_64') if os.path.isdir(os.path.join(prebuilt, d))),
+            'linux-x86_64')
+sysroot = os.path.join(prebuilt, host, 'sysroot')
 
 filtered_args = []
 skip_next = False

@@ -199,7 +199,10 @@ typedef struct DISC_STRUCT Fighter_804D6540_t {
 } Fighter_804D6540_t;
 DISC_ASSERT_SIZE(struct Fighter_804D6540_t, 0x8);
 /* 4D6540 */ extern DiscU32* Fighter_804D6540; ///< struct Fighter_804D6540_t*[kind]
-/* 4D6544 */ extern DiscU32* ftPartsTable;     ///< FighterPartsTable*[kind]
+/* 4D6544 */ extern DiscU32* ftPartsTable;
+/// PC: when set and true for a fighter, its input is held neutral (the move
+/// icon bake poses fighters itself).
+extern bool (*pc_fighter_input_mute)(Fighter_GObj* gobj);     ///< FighterPartsTable*[kind]
 /* 4D6548 */ extern DiscF32* Fighter_804D6548;
 /* 4D654C */ extern DiscF32 (*Fighter_804D654C)[5];
 /* 4D6550 */ extern DiscF32* Fighter_804D6550; ///< f32[msid][3] item throw attrs

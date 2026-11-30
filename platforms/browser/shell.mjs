@@ -36,6 +36,7 @@ function onFrame() {
   frames.count++;
   // Drawing: this launch worked (see BOOT_PENDING).
   if (frames.count === 30) {
+    startup.finish();
     try { localStorage.removeItem('melee-boot-pending'); } catch {}
   }
 }
@@ -133,6 +134,45 @@ function resetResolution() {
 // The game counts as started once it draws. Shader preparation on a first
 // visit can take a while, so the clock runs from when that is done, up to
 // 90 seconds in all.
+// The startup overlay: up from callMain until the game draws, saying what
+// it is doing rather than leaving a still screen.
+const startup = {
+  since: 0,
+  progress: '',
+  timer: 0,
+  begin() {
+    this.since = Date.now();
+    $('startup').hidden = false;
+    this.timer = setInterval(() => this.update(), 1000);
+  },
+  update() {
+    const seconds = Math.floor((Date.now() - this.since) / 1000);
+    const slow = seconds >= 6 ? ` (${seconds}s). The first start, or a warm phone, can take a little longer.` : '';
+    $('startup').querySelector('.detail').textContent =
+      this.progress ? `${this.progress}${slow}` : slow ? `Preparing graphics${slow}` : '';
+  },
+  finish() {
+    if (!this.timer) return;
+    clearInterval(this.timer);
+    this.timer = 0;
+    $('startup').classList.add('gone');
+    setTimeout(() => { $('startup').hidden = true; }, 250);
+  },
+};
+
+// The menus' status (pc_menu_status): PC_STATUS_* tones in src/pc/plan_ui.h.
+const TONES = { 1: '#9a9ab0', 2: '#f0c850', 3: '#40c070', 4: '#e0503a' };
+function showStatus(text, tone) {
+  const pill = $('pill');
+  if (!tone || !text) { pill.hidden = true; return; }
+  pill.querySelector('.text').textContent = text;
+  pill.querySelector('.mark').textContent = tone === 3 ? '✓' : tone === 4 ? '!' : '';
+  pill.style.setProperty('--tone', TONES[tone]);
+  pill.classList.toggle('busy', tone === 2);
+  pill.hidden = false;
+  if (tone !== 2 && navigator.vibrate) navigator.vibrate(15);
+}
+
 let prepared = false;
 function watchStart(since) {
   setTimeout(() => {
@@ -242,9 +282,12 @@ window.Module = {
   },
   onGraphicsPreparation: (done, total) => {
     if (done === total) prepared = true;
-    status(done === total ? '' : `Preparing graphics… ${Math.floor(done * 100 / total)}%`);
+    startup.progress = done === total ? '' : `Preparing graphics… ${Math.floor(done * 100 / total)}%`;
+    if (startup.timer) startup.update();
+    else status(startup.progress);
   },
   onRuntimeInitialized: () => { ready = true; begin(); },
+  onStatus: showStatus,
 };
 
 async function begin() {
@@ -257,10 +300,12 @@ async function begin() {
     if (!navigator.gpu) throw Error('This browser has no WebGPU. Try a current Chrome, Edge or Safari.');
     Module.discFile = disc;
     Module.readDisc = createDiscCache(disc).read;
-    // ?relay=1 skips the direct connection and goes through the server.
+    // Matches go through the server: only the picks cross it, and it connects
+    // at once, where a direct WebRTC channel took seconds to fail on many
+    // networks. ?direct=1 tries the direct channel first, as before.
     // ?join=ROOM, a friend's invite link: the game joins that lobby.
     const link = createLinkManager({ iceServers: await iceServers(), log,
-                                     forceRelay: params.get('relay') === '1', invite,
+                                     forceRelay: params.get('direct') !== '1', invite,
                                      onCopied: () => flash('Invite link copied. Send it to a friend!') });
     Module.tacticsLink = link;
     // While a closed lobby waits for its friend, a real button to share the
@@ -306,6 +351,8 @@ async function begin() {
     }
     status('');
     $('canvas').focus();
+    startup.begin();
+    setTimeout(() => startup.finish(), 90000);
     Module.callMain([]);
     try { localStorage.setItem(BOOT_PENDING, '1'); } catch {}
     watchStart(Date.now());

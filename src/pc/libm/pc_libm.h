@@ -76,6 +76,30 @@ double pc_rank_sqrt(double x);
         (w) = asuint(d);                                                                           \
     } while (0)
 
+/* For pc_logf (musl's ARM optimized-routines code). */
+#define WANT_ROUNDING 1
+
+static inline float asfloat(uint32_t i) {
+    union {
+        uint32_t i;
+        float f;
+    } u = {i};
+    return u.f;
+}
+
+static inline float eval_as_float(float x) {
+    float y = x;
+    return y;
+}
+
+static inline float fp_barrierf(float x) {
+    volatile float y = x;
+    return y;
+}
+
+static inline float pc_math_invalidf(float x) { return (x - x) / (x - x); }
+static inline float pc_math_divzerof(uint32_t sign) { return fp_barrierf(sign ? -1.0f : 1.0f) / 0.0f; }
+
 float pc_sindf(double);
 float pc_cosdf(double);
 float pc_tandf(double, int);

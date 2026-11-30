@@ -2,6 +2,9 @@
 #include <aurora/aurora.h>
 #include <aurora/dvd.h>
 #include <aurora/main.h>
+#if defined(MELEE_SHELL)
+#include "melee_host_internal.h"
+#endif
 #include <dolphin/ar.h>
 #include <dolphin/ax.h>
 #include <dolphin/card.h>
@@ -532,8 +535,8 @@ MELEE_EXPORT int main(int argc, char* argv[]) {
 #if defined(__ANDROID__)
     resources_path[0] = '\0'; /* assets come from the APK, not a directory */
 #else
-    snprintf(
-        resources_path, sizeof resources_path, "%sresources/", base_path != NULL ? base_path : "");
+    snprintf(resources_path, sizeof resources_path, "%s" PC_RESOURCES_DIR "/",
+        base_path != NULL ? base_path : "");
 #endif
 
     AuroraConfig config = {
@@ -569,7 +572,25 @@ MELEE_EXPORT int main(int argc, char* argv[]) {
     pc_gcadapter_init();
     pc_launcher_configure(&config);
 
+#if defined(__ANDROID__)
+    /* aurora_initialize makes the GPU surface at once. Launched behind the
+     * lock screen, SDL starts the game with a window that is already gone,
+     * and creating a surface on it crashes inside the Vulkan loader: wait
+     * until the app is in front with a surface. */
+    {
+        extern bool aurora_android_surface_ready(void);
+
+        while (!aurora_android_surface_ready()) {
+            SDL_Delay(20);
+        }
+    }
+#endif
     const AuroraInfo info = aurora_initialize(argc, argv, &config);
+#if defined(MELEE_SHELL)
+    /* The phone app lays its controls out around the game's view now that
+     * SDL has made the window (platforms/shell/melee_host.c). */
+    melee_host_attach(info.window);
+#endif
 
     /* Built-in fallback mappings for common 3rd-party GameCube adapters
      * (DragonRise / Mayflash in PC mode) so they work out-of-the-box even if
@@ -624,12 +645,13 @@ MELEE_EXPORT int main(int argc, char* argv[]) {
         SDL_AddGamepadMapping(k_builtin_mappings[i]);
     }
 
-    int mappings_loaded = SDL_AddGamepadMappingsFromFile("resources/gamecontrollerdb.txt");
+    int mappings_loaded = SDL_AddGamepadMappingsFromFile(PC_RESOURCES_DIR "/gamecontrollerdb.txt");
     if (mappings_loaded < 0) {
         char res_path[512];
         const char* base = SDL_GetBasePath();
         if (base != NULL) {
-            snprintf(res_path, sizeof(res_path), "%sresources/gamecontrollerdb.txt", base);
+            snprintf(
+                res_path, sizeof(res_path), "%s" PC_RESOURCES_DIR "/gamecontrollerdb.txt", base);
             mappings_loaded = SDL_AddGamepadMappingsFromFile(res_path);
         }
     }
